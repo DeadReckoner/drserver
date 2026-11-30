@@ -184,6 +184,13 @@ type FakeHabitService struct {
 	StreakFunc           func(c *gin.Context, habitID string) (int, error)
 	CompletionRateFunc   func(c *gin.Context, habitID string, days int) (float64, error)
 	TotalCompletionsFunc func(c *gin.Context, habitID string) (int64, error)
+
+	ReplaceStepsFunc    func(c *gin.Context, habitID string, steps types.HabitSteps) (types.HabitSteps, error)
+	CheckStepFunc       func(c *gin.Context, habitID, stepID string, date time.Time) error
+	UncheckStepFunc     func(c *gin.Context, habitID, stepID string, date time.Time) error
+	StepStateFunc       func(c *gin.Context, habitID string, date time.Time) (types.HabitStepCheckResponse, bool, error)
+	CheckAllStepsFunc   func(c *gin.Context, habitID string, date time.Time) error
+	ClearStepChecksFunc func(c *gin.Context, habitID string, date time.Time) error
 }
 
 var _ handlers.HabitService = (*FakeHabitService)(nil)
@@ -280,4 +287,43 @@ func (f *FakeHabitService) TotalCompletions(c *gin.Context, id string) (int64, e
 		panic("FakeHabitService.TotalCompletionsFunc not set")
 	}
 	return f.TotalCompletionsFunc(c, id)
+}
+func (f *FakeHabitService) ReplaceSteps(c *gin.Context, id string, steps types.HabitSteps) (types.HabitSteps, error) {
+	if f.ReplaceStepsFunc == nil {
+		panic("FakeHabitService.ReplaceStepsFunc not set")
+	}
+	return f.ReplaceStepsFunc(c, id, steps)
+}
+func (f *FakeHabitService) CheckStep(c *gin.Context, id, stepID string, date time.Time) error {
+	if f.CheckStepFunc == nil {
+		panic("FakeHabitService.CheckStepFunc not set")
+	}
+	return f.CheckStepFunc(c, id, stepID, date)
+}
+func (f *FakeHabitService) UncheckStep(c *gin.Context, id, stepID string, date time.Time) error {
+	if f.UncheckStepFunc == nil {
+		panic("FakeHabitService.UncheckStepFunc not set")
+	}
+	return f.UncheckStepFunc(c, id, stepID, date)
+}
+func (f *FakeHabitService) StepState(c *gin.Context, id string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
+	if f.StepStateFunc == nil {
+		panic("FakeHabitService.StepStateFunc not set")
+	}
+	return f.StepStateFunc(c, id, date)
+}
+
+// CheckAllSteps and ClearStepChecks default to no-ops: POST/DELETE
+// /complete call them on every habit, and most tests don't care about steps.
+func (f *FakeHabitService) CheckAllSteps(c *gin.Context, id string, date time.Time) error {
+	if f.CheckAllStepsFunc == nil {
+		return nil
+	}
+	return f.CheckAllStepsFunc(c, id, date)
+}
+func (f *FakeHabitService) ClearStepChecks(c *gin.Context, id string, date time.Time) error {
+	if f.ClearStepChecksFunc == nil {
+		return nil
+	}
+	return f.ClearStepChecksFunc(c, id, date)
 }

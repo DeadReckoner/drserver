@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"dr/server/database"
+	"dr/server/log"
 	"dr/server/types"
 
 	"github.com/gin-gonic/gin"
@@ -142,22 +143,76 @@ type HabitService interface {
 	Streak(c *gin.Context, habitID string) (int, error)
 	CompletionRate(c *gin.Context, habitID string, days int) (float64, error)
 	TotalCompletions(c *gin.Context, habitID string) (int64, error)
+
+	// Steps (optional per-habit checklist).
+	ReplaceSteps(c *gin.Context, habitID string, steps types.HabitSteps) (types.HabitSteps, error)
+	CheckStep(c *gin.Context, habitID, stepID string, date time.Time) error
+	UncheckStep(c *gin.Context, habitID, stepID string, date time.Time) error
+	// StepState returns the checked steps and completion state for a date;
+	// allChecked is true when the habit has steps and all are checked.
+	StepState(c *gin.Context, habitID string, date time.Time) (state types.HabitStepCheckResponse, allChecked bool, err error)
+	CheckAllSteps(c *gin.Context, habitID string, date time.Time) error
+	ClearStepChecks(c *gin.Context, habitID string, date time.Time) error
 }
 
 // DBHabitService is the production implementation: a stateless adapter.
 type DBHabitService struct{}
 
+// Create inserts the habit and, if it has any, its steps. Should the steps
+// fail to save, the new habit is deleted again so the caller never ends up
+// with a half-created habit.
 func (DBHabitService) Create(c *gin.Context, h types.Habit) (types.Habit, error) {
-	return database.CreateHabit(c, h)
+	steps := h.Steps
+	h.Steps = nil
+	created, err := database.CreateHabit(c, h)
+	if err != nil {
+		return created, err
+	}
+	created.Steps = types.HabitSteps{}
+	if len(steps) > 0 {
+		saved, err := database.ReplaceHabitSteps(c, created.HabitID, steps)
+		if err != nil {
+			if delErr := database.DeleteHabit(c, created.HabitID); delErr != nil {
+				log.Error(c.Request.Context(), "CreateHabit: failed to roll back habit after step error", delErr)
+			}
+			return types.Habit{}, err
+		}
+		created.Steps = saved
+	}
+	return created, nil
 }
 func (DBHabitService) Get(c *gin.Context, id string) types.Habit {
-	return database.GetHabit(c, id)
+	h := database.GetHabit(c, id)
+	if h.HabitID != "" {
+		list := []types.Habit{h}
+		if err := database.AttachHabitSteps(list); err != nil {
+			log.Error(c.Request.Context(), "GetHabit: failed to load steps", err)
+		}
+		h = list[0]
+	}
+	return h
 }
 func (DBHabitService) List(c *gin.Context, includeArchived bool) ([]types.Habit, error) {
-	return database.GetAllHabits(c, includeArchived)
+	habits, err := database.GetAllHabits(c, includeArchived)
+	if err != nil {
+		return habits, err
+	}
+	if err := database.AttachHabitSteps(habits); err != nil {
+		return nil, err
+	}
+	return habits, nil
 }
 func (DBHabitService) Update(c *gin.Context, id string, h types.Habit) (types.Habit, error) {
-	return database.UpdateHabit(c, id, h)
+	h.Steps = nil
+	updated, err := database.UpdateHabit(c, id, h)
+	if err != nil {
+		return updated, err
+	}
+	list := []types.Habit{updated}
+	if err := database.AttachHabitSteps(list); err != nil {
+		return types.Habit{}, err
+	}
+	return list[0], nil
 }
 func (DBHabitService) Delete(c *gin.Context, id string) error {
 	return database.DeleteHabit(c, id)
@@ -169,10 +224,25 @@ func (DBHabitService) Location(c *gin.Context) *time.Location {
 	return database.UserLocation(c.GetString("user_id"))
 }
 func (DBHabitService) ForDate(c *gin.Context, date time.Time) ([]types.HabitWithStatus, error) {
-	return database.GetHabitsForDate(c, date)
+	habits, err := database.GetHabitsForDate(c, date)
+	if err != nil || len(habits) == 0 {
+		return habits, err
+	}
+	key := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	if err := database.AttachHabitStepStatus(c.GetString("user_id"), map[string][]types.HabitWithStatus{key: habits}); err != nil {
+		return nil, err
+	}
+	return habits, nil
 }
 func (DBHabitService) ForDateRange(c *gin.Context, start, end time.Time) (map[string][]types.HabitWithStatus, error) {
-	return database.GetHabitsForDateRange(c, start, end)
+	byDate, err := database.GetHabitsForDateRange(c, start, end)
+	if err != nil {
+		return byDate, err
+	}
+	if err := database.AttachHabitStepStatus(c.GetString("user_id"), byDate); err != nil {
+		return nil, err
+	}
+	return byDate, nil
 }
 func (DBHabitService) Complete(c *gin.Context, id string, date time.Time, notes string) (*types.HabitCompletion, error) {
 	return database.CompleteHabit(c, id, date, notes)
@@ -191,4 +261,22 @@ func (DBHabitService) CompletionRate(c *gin.Context, id string, days int) (float
 }
 func (DBHabitService) TotalCompletions(c *gin.Context, id string) (int64, error) {
 	return database.GetTotalCompletions(c, id)
+}
+func (DBHabitService) ReplaceSteps(c *gin.Context, id string, steps types.HabitSteps) (types.HabitSteps, error) {
+	return database.ReplaceHabitSteps(c, id, steps)
+}
+func (DBHabitService) CheckStep(c *gin.Context, id, stepID string, date time.Time) error {
+	return database.CheckHabitStep(c, id, stepID, date)
+}
+func (DBHabitService) UncheckStep(c *gin.Context, id, stepID string, date time.Time) error {
+	return database.UncheckHabitStep(c, id, stepID, date)
+}
+func (DBHabitService) StepState(c *gin.Context, id string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
+	return database.GetHabitStepState(c, id, date)
+}
+func (DBHabitService) CheckAllSteps(c *gin.Context, id string, date time.Time) error {
+	return database.CheckAllHabitSteps(c, id, date)
+}
+func (DBHabitService) ClearStepChecks(c *gin.Context, id string, date time.Time) error {
+	return database.ClearHabitStepChecks(c, id, date)
 }

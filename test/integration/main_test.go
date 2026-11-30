@@ -135,6 +135,21 @@ var migrationFiles = []string{
 	"20260602000000_create_pending_notifications.sql",
 	"20260603000000_create_digest_items.sql",
 	"20260614000000_add_carryover_notification_prefs.sql",
+	// Habits + habit steps (drserver#126), and entitlements for the plan-limit
+	// check that habit creation goes through.
+	"20260107000000_add_habits_system.sql",
+	"20260525000000_create_entitlements.sql",
+	"20261130000000_create_habit_steps.sql",
+}
+
+// afterMigrationSQL runs right after the named migration file. It stands in
+// for later migrations this harness does not replay because they depend on
+// tables it does not create: habits.anchor_id comes from
+// 20260122000000_add_habit_anchor_support.sql, which also alters
+// anchor_requests.
+var afterMigrationSQL = map[string]string{
+	"20260107000000_add_habits_system.sql": `alter table public.habits
+	  add column anchor_id uuid references public.users(user_id) on delete set null;`,
 }
 
 func TestMain(m *testing.M) {
@@ -235,6 +250,11 @@ func applySchema(gdb *gorm.DB) error {
 		// dollar-quoted function bodies) run in a single Exec.
 		if err := gdb.Exec(string(b)).Error; err != nil {
 			return fmt.Errorf("apply %s: %w", name, err)
+		}
+		if extra, ok := afterMigrationSQL[name]; ok {
+			if err := gdb.Exec(extra).Error; err != nil {
+				return fmt.Errorf("after %s: %w", name, err)
+			}
 		}
 	}
 	return nil
