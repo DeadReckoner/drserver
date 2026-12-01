@@ -38,7 +38,7 @@ func TestHabits_MissingUserID_NoSQL(t *testing.T) {
 		{"DeleteHabit", func() error { return DeleteHabit(dbnotifCtx(""), dbnotifHabitID) }},
 		{"ArchiveHabit", func() error { return ArchiveHabit(dbnotifCtx(""), dbnotifHabitID) }},
 		{"CompleteHabit", func() error { _, err := CompleteHabit(dbnotifCtx(""), dbnotifHabitID, date, ""); return err }},
-		{"UncompleteHabit", func() error { return UncompleteHabit(dbnotifCtx(""), dbnotifHabitID, date) }},
+		{"UncompleteHabit", func() error { _, err := UncompleteHabit(dbnotifCtx(""), dbnotifHabitID, date); return err }},
 		{"GetCompletions", func() error { _, err := GetCompletions(dbnotifCtx(""), dbnotifHabitID, 10); return err }},
 	}
 	for _, tc := range calls {
@@ -357,7 +357,9 @@ func TestUncompleteHabit_IdempotentDelete(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 
-		require.NoError(t, UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input))
+		removed, err := UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input)
+		require.NoError(t, err)
+		assert.True(t, removed, "a deleted row must be reported as removed")
 	})
 
 	t.Run("zero rows is still success", func(t *testing.T) {
@@ -369,7 +371,11 @@ func TestUncompleteHabit_IdempotentDelete(t *testing.T) {
 		mock.ExpectCommit()
 
 		// Idempotent contract: un-completing an un-completed day is a no-op.
-		require.NoError(t, UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input))
+		// It reports removed=false, which is what stops the caller emitting
+		// a second work_item_skipped when two requests race.
+		removed, err := UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input)
+		require.NoError(t, err)
+		assert.False(t, removed, "nothing was deleted, so nothing was removed")
 	})
 
 	t.Run("db error propagates", func(t *testing.T) {
@@ -379,7 +385,8 @@ func TestUncompleteHabit_IdempotentDelete(t *testing.T) {
 			WillReturnError(errors.New("delete failed"))
 		mock.ExpectRollback()
 
-		assert.ErrorContains(t, UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input), "delete failed")
+		_, err := UncompleteHabit(dbnotifCtx(testUserID), dbnotifHabitID, input)
+		assert.ErrorContains(t, err, "delete failed")
 	})
 }
 

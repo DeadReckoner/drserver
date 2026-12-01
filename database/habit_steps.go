@@ -13,9 +13,9 @@ import (
 
 // Habit steps are an optional checklist on a habit. Check state is stored per
 // occurrence date in habit_step_checks, so a new occurrence starts with
-// nothing checked. Partial checks never touch habit_completions: only the
-// handler layer turns "every step checked" into a completion, through the same
-// path as POST /habits/:habitid/complete.
+// nothing checked. Partial checks never touch habit_completions:
+// SetHabitStepCheck turns "every step checked" into a completion, in the same
+// transaction as the check itself.
 
 // habitStepDate normalizes a date to UTC midnight, the same key
 // habit_completions.date uses (see CompleteHabit).
@@ -251,102 +251,44 @@ func ReplaceHabitSteps(c *gin.Context, habitID string, steps types.HabitSteps) (
 	return result, nil
 }
 
-// verifyHabitStep checks that the habit belongs to the caller and the step
-// belongs to the habit. Either miss is reported as not-found so another
-// user's ids are indistinguishable from ids that do not exist.
-func verifyHabitStep(userID, habitID, stepID string) error {
-	var n int64
-	if err := db.Model(&types.Habit{}).
+// lockHabitForSteps takes a row lock on the caller's habit for the rest of the
+// transaction. Every operation that reads the habit's step checks and then
+// writes habit_completions takes it first, so those operations run one at a
+// time per habit, on whichever machine they land. A habit that is missing or
+// belongs to someone else is reported as not-found.
+func lockHabitForSteps(tx *gorm.DB, userID, habitID string) error {
+	var habit types.Habit
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("habit_id").
 		Where("habit_id = ? AND user_id = ?", habitID, userID).
-		Count(&n).Error; err != nil {
-		return err
-	}
-	if n == 0 {
+		First(&habit).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return types.ErrHabitNotFound
 	}
-	if err := db.Model(&types.HabitStep{}).
-		Where("step_id = ? AND habit_id = ?", stepID, habitID).
-		Count(&n).Error; err != nil {
-		return err
-	}
-	if n == 0 {
-		return types.ErrHabitStepNotFound
-	}
-	return nil
+	return err
 }
 
-// CheckHabitStep marks one step checked for a date. Idempotent.
-func CheckHabitStep(c *gin.Context, habitID, stepID string, date time.Time) error {
-	ctx := c.Request.Context()
-	userID, ok := habitStepUserID(c)
-	if !ok {
-		log.Error(ctx, "CheckHabitStep: missing or invalid user_id")
-		return types.ErrHabitNotFound
-	}
-	if err := verifyHabitStep(userID, habitID, stepID); err != nil {
-		return err
-	}
-	check := types.HabitStepCheck{
-		HabitID:   habitID,
-		StepID:    stepID,
-		UserID:    userID,
-		Date:      habitStepDate(date),
-		CheckedAt: time.Now(),
-	}
-	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&check).Error; err != nil {
-		log.Error(ctx, "CheckHabitStep: insert failed", err)
-		return err
-	}
-	return nil
-}
-
-// UncheckHabitStep clears one step's check for a date. Idempotent.
-func UncheckHabitStep(c *gin.Context, habitID, stepID string, date time.Time) error {
-	ctx := c.Request.Context()
-	userID, ok := habitStepUserID(c)
-	if !ok {
-		log.Error(ctx, "UncheckHabitStep: missing or invalid user_id")
-		return types.ErrHabitNotFound
-	}
-	if err := verifyHabitStep(userID, habitID, stepID); err != nil {
-		return err
-	}
-	if err := db.Where("step_id = ? AND date = ?", stepID, habitStepDate(date)).
-		Delete(&types.HabitStepCheck{}).Error; err != nil {
-		log.Error(ctx, "UncheckHabitStep: delete failed", err)
-		return err
-	}
-	return nil
-}
-
-// GetHabitStepState reports, for one habit and date, which of its current
-// steps are checked and whether a habit_completions row exists. allChecked is
-// true only when the habit has at least one step and every one is checked.
-func GetHabitStepState(c *gin.Context, habitID string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-	ctx := c.Request.Context()
-	dateOnly := habitStepDate(date)
+// habitStepState reports, for one habit and date, which of its current steps
+// are checked and whether a habit_completions row exists. allChecked is true
+// only when the habit has at least one step and every one is checked. q is
+// the transaction to read through.
+func habitStepState(q *gorm.DB, userID, habitID string, dateOnly time.Time) (types.HabitStepCheckResponse, bool, error) {
 	resp := types.HabitStepCheckResponse{
 		HabitID:        habitID,
 		Date:           dateOnly.Format("2006-01-02"),
 		CheckedStepIDs: types.StepIDs{},
 	}
-	userID, ok := habitStepUserID(c)
-	if !ok {
-		log.Error(ctx, "GetHabitStepState: missing or invalid user_id")
-		return resp, false, types.ErrHabitNotFound
-	}
 
 	var steps []types.HabitStep
-	if err := db.Joins("JOIN habits ON habits.habit_id = habit_steps.habit_id").
-		Where("habit_steps.habit_id = ? AND habits.user_id = ?", habitID, userID).
-		Order("habit_steps.position ASC, habit_steps.created_at ASC").
+	if err := q.Where("habit_id = ?", habitID).
+		Order("position ASC, created_at ASC").
 		Find(&steps).Error; err != nil {
 		return resp, false, err
 	}
 
 	var checkedIDs []string
 	if len(steps) > 0 {
-		if err := db.Model(&types.HabitStepCheck{}).
+		if err := q.Model(&types.HabitStepCheck{}).
 			Where("habit_id = ? AND user_id = ? AND date = ?", habitID, userID, dateOnly).
 			Pluck("step_id", &checkedIDs).Error; err != nil {
 			return resp, false, err
@@ -363,7 +305,7 @@ func GetHabitStepState(c *gin.Context, habitID string, date time.Time) (types.Ha
 	}
 
 	var n int64
-	if err := db.Model(&types.HabitCompletion{}).
+	if err := q.Model(&types.HabitCompletion{}).
 		Where("habit_id = ? AND user_id = ? AND date = ?", habitID, userID, dateOnly).
 		Count(&n).Error; err != nil {
 		return resp, false, err
@@ -372,6 +314,165 @@ func GetHabitStepState(c *gin.Context, habitID string, date time.Time) (types.Ha
 
 	allChecked := len(steps) > 0 && len(resp.CheckedStepIDs) == len(steps)
 	return resp, allChecked, nil
+}
+
+// createHabitCompletion inserts the habit_completions row for a date, with the
+// same fields CompleteHabit writes. It returns nil without an error when a row
+// for that habit and date already exists, so the caller can tell "I completed
+// it" from "it was already complete".
+func createHabitCompletion(tx *gorm.DB, userID, habitID string, dateOnly time.Time) (*types.HabitCompletion, error) {
+	completion := types.HabitCompletion{
+		HabitID:     habitID,
+		UserID:      userID,
+		CompletedAt: time.Now(),
+		Date:        dateOnly,
+	}
+	res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&completion)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, nil
+	}
+	return &completion, nil
+}
+
+// SetHabitStepCheck checks or unchecks one step of the caller's habit for a
+// date and keeps habit_completions in step with the result, all in one
+// transaction under the habit's row lock:
+//
+//   - checking the last unchecked step creates the completion;
+//   - unchecking any step of a completed habit removes it;
+//   - a partial check never creates one.
+//
+// Doing these together is what guarantees a habit is never left completed
+// with a step unchecked. As separate statements, a check and an uncheck
+// arriving together (on two machines, say) could each act on a state the
+// other had already changed.
+//
+// The result says whether this call created or removed the completion, so the
+// caller emits the matching analytics event exactly once however many
+// requests race. Both directions are idempotent. An unknown or foreign habit
+// or step is reported as not-found.
+func SetHabitStepCheck(c *gin.Context, habitID, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error) {
+	ctx := c.Request.Context()
+	userID, ok := habitStepUserID(c)
+	if !ok {
+		log.Error(ctx, "SetHabitStepCheck: missing or invalid user_id")
+		return types.HabitStepToggle{}, types.ErrHabitNotFound
+	}
+	dateOnly := habitStepDate(date)
+
+	var out types.HabitStepToggle
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockHabitForSteps(tx, userID, habitID); err != nil {
+			return err
+		}
+
+		var n int64
+		if err := tx.Model(&types.HabitStep{}).
+			Where("step_id = ? AND habit_id = ?", stepID, habitID).
+			Count(&n).Error; err != nil {
+			return err
+		}
+		if n == 0 {
+			return types.ErrHabitStepNotFound
+		}
+
+		if checked {
+			check := types.HabitStepCheck{
+				HabitID:   habitID,
+				StepID:    stepID,
+				UserID:    userID,
+				Date:      dateOnly,
+				CheckedAt: time.Now(),
+			}
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&check).Error; err != nil {
+				return err
+			}
+		} else {
+			if err := tx.Where("step_id = ? AND user_id = ? AND date = ?", stepID, userID, dateOnly).
+				Delete(&types.HabitStepCheck{}).Error; err != nil {
+				return err
+			}
+		}
+
+		state, allChecked, err := habitStepState(tx, userID, habitID, dateOnly)
+		if err != nil {
+			return err
+		}
+
+		var created *types.HabitCompletion
+		removed := false
+		switch {
+		case checked && allChecked && !state.IsCompleted:
+			if created, err = createHabitCompletion(tx, userID, habitID, dateOnly); err != nil {
+				return err
+			}
+			state.IsCompleted = true
+		case !checked && state.IsCompleted:
+			res := tx.Where("habit_id = ? AND user_id = ? AND date = ?", habitID, userID, dateOnly).
+				Delete(&types.HabitCompletion{})
+			if res.Error != nil {
+				return res.Error
+			}
+			removed = res.RowsAffected > 0
+			state.IsCompleted = false
+		}
+
+		out = types.HabitStepToggle{State: state, CompletionCreated: created, CompletionRemoved: removed}
+		return nil
+	})
+	if err != nil {
+		var herr types.HabitError
+		if !errors.As(err, &herr) {
+			log.Error(ctx, "SetHabitStepCheck: failed", err)
+		}
+		return types.HabitStepToggle{}, err
+	}
+	return out, nil
+}
+
+// CompleteHabitIfAllStepsChecked creates the completion for a date when the
+// caller's habit has steps, every one of them is checked for that date, and
+// no completion exists yet. It returns the new completion, or nil when it did
+// nothing.
+//
+// This is for edits to the step list. Removing the only unchecked step leaves
+// every remaining step checked without anyone checking a step, and nothing
+// else would then complete the habit.
+func CompleteHabitIfAllStepsChecked(c *gin.Context, habitID string, date time.Time) (*types.HabitCompletion, error) {
+	ctx := c.Request.Context()
+	userID, ok := habitStepUserID(c)
+	if !ok {
+		log.Error(ctx, "CompleteHabitIfAllStepsChecked: missing or invalid user_id")
+		return nil, types.ErrHabitNotFound
+	}
+	dateOnly := habitStepDate(date)
+
+	var created *types.HabitCompletion
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockHabitForSteps(tx, userID, habitID); err != nil {
+			return err
+		}
+		state, allChecked, err := habitStepState(tx, userID, habitID, dateOnly)
+		if err != nil {
+			return err
+		}
+		if !allChecked || state.IsCompleted {
+			return nil
+		}
+		created, err = createHabitCompletion(tx, userID, habitID, dateOnly)
+		return err
+	})
+	if err != nil {
+		var herr types.HabitError
+		if !errors.As(err, &herr) {
+			log.Error(ctx, "CompleteHabitIfAllStepsChecked: failed", err)
+		}
+		return nil, err
+	}
+	return created, nil
 }
 
 // CheckAllHabitSteps checks every step of the caller's habit for a date. A

@@ -179,18 +179,18 @@ type FakeHabitService struct {
 	ForDateFunc          func(c *gin.Context, date time.Time) ([]types.HabitWithStatus, error)
 	ForDateRangeFunc     func(c *gin.Context, start, end time.Time) (map[string][]types.HabitWithStatus, error)
 	CompleteFunc         func(c *gin.Context, habitID string, date time.Time, notes string) (*types.HabitCompletion, error)
-	UncompleteFunc       func(c *gin.Context, habitID string, date time.Time) error
+	UncompleteFunc       func(c *gin.Context, habitID string, date time.Time) (bool, error)
 	CompletionsFunc      func(c *gin.Context, habitID string, limit int) ([]types.HabitCompletion, error)
 	StreakFunc           func(c *gin.Context, habitID string) (int, error)
 	CompletionRateFunc   func(c *gin.Context, habitID string, days int) (float64, error)
 	TotalCompletionsFunc func(c *gin.Context, habitID string) (int64, error)
 
-	ReplaceStepsFunc    func(c *gin.Context, habitID string, steps types.HabitSteps) (types.HabitSteps, error)
-	CheckStepFunc       func(c *gin.Context, habitID, stepID string, date time.Time) error
-	UncheckStepFunc     func(c *gin.Context, habitID, stepID string, date time.Time) error
-	StepStateFunc       func(c *gin.Context, habitID string, date time.Time) (types.HabitStepCheckResponse, bool, error)
-	CheckAllStepsFunc   func(c *gin.Context, habitID string, date time.Time) error
-	ClearStepChecksFunc func(c *gin.Context, habitID string, date time.Time) error
+	ReplaceStepsFunc func(c *gin.Context, habitID string, steps types.HabitSteps) (types.HabitSteps, error)
+	ToggleStepFunc   func(c *gin.Context, habitID, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error)
+	// CompleteIfAllStepsCheckedFunc defaults to "did nothing" when unset.
+	CompleteIfAllStepsCheckedFunc func(c *gin.Context, habitID string, date time.Time) (*types.HabitCompletion, error)
+	CheckAllStepsFunc             func(c *gin.Context, habitID string, date time.Time) error
+	ClearStepChecksFunc           func(c *gin.Context, habitID string, date time.Time) error
 }
 
 var _ handlers.HabitService = (*FakeHabitService)(nil)
@@ -258,7 +258,7 @@ func (f *FakeHabitService) Complete(c *gin.Context, id string, date time.Time, n
 	}
 	return f.CompleteFunc(c, id, date, notes)
 }
-func (f *FakeHabitService) Uncomplete(c *gin.Context, id string, date time.Time) error {
+func (f *FakeHabitService) Uncomplete(c *gin.Context, id string, date time.Time) (bool, error) {
 	if f.UncompleteFunc == nil {
 		panic("FakeHabitService.UncompleteFunc not set")
 	}
@@ -294,23 +294,20 @@ func (f *FakeHabitService) ReplaceSteps(c *gin.Context, id string, steps types.H
 	}
 	return f.ReplaceStepsFunc(c, id, steps)
 }
-func (f *FakeHabitService) CheckStep(c *gin.Context, id, stepID string, date time.Time) error {
-	if f.CheckStepFunc == nil {
-		panic("FakeHabitService.CheckStepFunc not set")
+func (f *FakeHabitService) ToggleStep(c *gin.Context, id, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error) {
+	if f.ToggleStepFunc == nil {
+		panic("FakeHabitService.ToggleStepFunc not set")
 	}
-	return f.CheckStepFunc(c, id, stepID, date)
+	return f.ToggleStepFunc(c, id, stepID, date, checked)
 }
-func (f *FakeHabitService) UncheckStep(c *gin.Context, id, stepID string, date time.Time) error {
-	if f.UncheckStepFunc == nil {
-		panic("FakeHabitService.UncheckStepFunc not set")
+
+// CompleteIfAllStepsChecked defaults to "did nothing": every PATCH that
+// carries steps calls it, and most tests don't care.
+func (f *FakeHabitService) CompleteIfAllStepsChecked(c *gin.Context, id string, date time.Time) (*types.HabitCompletion, error) {
+	if f.CompleteIfAllStepsCheckedFunc == nil {
+		return nil, nil
 	}
-	return f.UncheckStepFunc(c, id, stepID, date)
-}
-func (f *FakeHabitService) StepState(c *gin.Context, id string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-	if f.StepStateFunc == nil {
-		panic("FakeHabitService.StepStateFunc not set")
-	}
-	return f.StepStateFunc(c, id, date)
+	return f.CompleteIfAllStepsCheckedFunc(c, id, date)
 }
 
 // CheckAllSteps and ClearStepChecks default to no-ops: POST/DELETE

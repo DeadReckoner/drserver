@@ -211,18 +211,25 @@ func TestHabitSteps_Update_ForeignStepID_Returns400_NoFieldUpdate(t *testing.T) 
 
 // --- Check / uncheck ---------------------------------------------------------
 
+// toggle builds the service's answer to a step toggle.
+func toggle(habitID string, date time.Time, completed bool, checked ...string) types.HabitStepToggle {
+	return types.HabitStepToggle{State: types.HabitStepCheckResponse{
+		HabitID:        habitID,
+		Date:           dayOf(date),
+		CheckedStepIDs: append(types.StepIDs{}, checked...),
+		IsCompleted:    completed,
+	}}
+}
+
 func TestHabitSteps_PartialCheck_DoesNotComplete(t *testing.T) {
 	rec := recordEvents(t)
 	habitID, stepID := uuid.NewString(), uuid.NewString()
-	var checkedDate time.Time
-	// CompleteFunc unset: a partial check must never reach it.
+	var gotDate time.Time
+	var gotChecked bool
 	svc := &testutil.FakeHabitService{
-		CheckStepFunc: func(c *gin.Context, _, _ string, date time.Time) error {
-			checkedDate = date
-			return nil
-		},
-		StepStateFunc: func(c *gin.Context, h string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-			return types.HabitStepCheckResponse{HabitID: h, Date: dayOf(date), CheckedStepIDs: types.StepIDs{stepID}}, false, nil
+		ToggleStepFunc: func(c *gin.Context, h, _ string, date time.Time, checked bool) (types.HabitStepToggle, error) {
+			gotDate, gotChecked = date, checked
+			return toggle(h, date, false, stepID), nil
 		},
 	}
 	router := newHabitRouter(svc)
@@ -236,90 +243,93 @@ func TestHabitSteps_PartialCheck_DoesNotComplete(t *testing.T) {
 	if resp.IsCompleted || resp.Date != "2026-11-02" || len(resp.CheckedStepIDs) != 1 {
 		t.Errorf("resp = %+v", resp)
 	}
-	if dayOf(checkedDate) != "2026-11-02" {
-		t.Errorf("checked date = %s", dayOf(checkedDate))
+	if dayOf(gotDate) != "2026-11-02" || !gotChecked {
+		t.Errorf("service got date=%s checked=%v, want 2026-11-02 true", dayOf(gotDate), gotChecked)
 	}
 	if n := rec.count(analytics.EventWorkItemCompleted); n != 0 {
 		t.Errorf("partial check emitted %d work_item_completed events", n)
 	}
 }
 
-func TestHabitSteps_LastCheck_CompletesThroughCompletePath(t *testing.T) {
+func TestHabitSteps_LastCheck_EmitsCompletedOnlyWhenTheRowWasCreated(t *testing.T) {
 	rec := recordEvents(t)
 	habitID, stepID := uuid.NewString(), uuid.NewString()
-	completions := 0
+	calls := 0
 	svc := &testutil.FakeHabitService{
-		CheckStepFunc: func(c *gin.Context, _, _ string, _ time.Time) error { return nil },
-		StepStateFunc: func(c *gin.Context, h string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-			return types.HabitStepCheckResponse{HabitID: h, Date: dayOf(date), CheckedStepIDs: types.StepIDs{stepID}, IsCompleted: completions > 0}, true, nil
-		},
-		CompleteFunc: func(c *gin.Context, _ string, _ time.Time, _ string) (*types.HabitCompletion, error) {
-			completions++
-			return &types.HabitCompletion{}, nil
+		ToggleStepFunc: func(c *gin.Context, h, _ string, date time.Time, _ bool) (types.HabitStepToggle, error) {
+			calls++
+			result := toggle(h, date, true, stepID)
+			// Only the call that created the completion row reports it.
+			// A repeat, or the loser of a race on the last step, sees a
+			// completed habit but created nothing.
+			if calls == 1 {
+				result.CompletionCreated = &types.HabitCompletion{}
+			}
+			return result, nil
 		},
 	}
 	router := newHabitRouter(svc)
 
-	w := testutil.Do(t, router, http.MethodPost, stepPath(habitID, stepID, "date=2026-11-02"), testUser, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
-	}
-	var resp types.HabitStepCheckResponse
-	testutil.DecodeJSON(t, w, &resp)
-	if !resp.IsCompleted || completions != 1 {
-		t.Errorf("resp=%+v completions=%d, want completed once", resp, completions)
+	for i := 1; i <= 2; i++ {
+		w := testutil.Do(t, router, http.MethodPost, stepPath(habitID, stepID, "date=2026-11-02"), testUser, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("call %d: status %d; body=%s", i, w.Code, w.Body.String())
+		}
+		var resp types.HabitStepCheckResponse
+		testutil.DecodeJSON(t, w, &resp)
+		if !resp.IsCompleted {
+			t.Errorf("call %d: resp=%+v, want completed", i, resp)
+		}
 	}
 	if n := rec.count(analytics.EventWorkItemCompleted); n != 1 {
-		t.Errorf("work_item_completed emitted %d times, want 1", n)
-	}
-
-	// Checking again on an already completed day neither re-completes nor
-	// re-emits.
-	w = testutil.Do(t, router, http.MethodPost, stepPath(habitID, stepID, "date=2026-11-02"), testUser, nil)
-	if w.Code != http.StatusOK || completions != 1 || rec.count(analytics.EventWorkItemCompleted) != 1 {
-		t.Errorf("re-check: status %d, completions %d, events %d", w.Code, completions, rec.count(analytics.EventWorkItemCompleted))
+		t.Errorf("work_item_completed emitted %d times over two checks, want 1", n)
 	}
 }
 
-func TestHabitSteps_Uncheck_UncompletesCompletedHabit(t *testing.T) {
+func TestHabitSteps_Uncheck_EmitsSkippedOnlyWhenTheRowWasRemoved(t *testing.T) {
 	rec := recordEvents(t)
-	uncompleted := 0
+	calls := 0
+	var gotChecked bool
 	svc := &testutil.FakeHabitService{
-		UncheckStepFunc: func(c *gin.Context, _, _ string, _ time.Time) error { return nil },
-		StepStateFunc: func(c *gin.Context, h string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-			return types.HabitStepCheckResponse{HabitID: h, Date: dayOf(date), IsCompleted: true}, false, nil
-		},
-		UncompleteFunc: func(c *gin.Context, _ string, _ time.Time) error {
-			uncompleted++
-			return nil
+		ToggleStepFunc: func(c *gin.Context, h, _ string, date time.Time, checked bool) (types.HabitStepToggle, error) {
+			calls++
+			gotChecked = checked
+			result := toggle(h, date, false)
+			// Two unchecks of a completed habit arriving together: only one
+			// of them removes the completion row.
+			result.CompletionRemoved = calls == 1
+			return result, nil
 		},
 	}
 	router := newHabitRouter(svc)
 
-	w := testutil.Do(t, router, http.MethodDelete, stepPath(uuid.NewString(), uuid.NewString(), "date=2026-11-02"), testUser, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
+	for i := 1; i <= 2; i++ {
+		w := testutil.Do(t, router, http.MethodDelete, stepPath(uuid.NewString(), uuid.NewString(), "date=2026-11-02"), testUser, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("call %d: status %d; body=%s", i, w.Code, w.Body.String())
+		}
+		var resp types.HabitStepCheckResponse
+		testutil.DecodeJSON(t, w, &resp)
+		if resp.IsCompleted {
+			t.Errorf("call %d: resp=%+v, want not completed", i, resp)
+		}
+		if !strings.Contains(w.Body.String(), `"checked_step_ids":[]`) {
+			t.Errorf("checked_step_ids must be [] not null: %s", w.Body.String())
+		}
 	}
-	var resp types.HabitStepCheckResponse
-	testutil.DecodeJSON(t, w, &resp)
-	if resp.IsCompleted || uncompleted != 1 {
-		t.Errorf("resp=%+v uncompleted=%d", resp, uncompleted)
-	}
-	if !strings.Contains(w.Body.String(), `"checked_step_ids":[]`) {
-		t.Errorf("checked_step_ids must be [] not null: %s", w.Body.String())
+	if gotChecked {
+		t.Error("DELETE must ask the service to uncheck")
 	}
 	if n := rec.count(analytics.EventWorkItemSkipped); n != 1 {
-		t.Errorf("work_item_skipped emitted %d times, want 1", n)
+		t.Errorf("work_item_skipped emitted %d times over two unchecks, want 1", n)
 	}
 }
 
-func TestHabitSteps_Uncheck_NotCompleted_NoUncomplete(t *testing.T) {
+func TestHabitSteps_Uncheck_NotCompleted_NoSkipped(t *testing.T) {
 	rec := recordEvents(t)
-	// UncompleteFunc unset: must not be called.
 	svc := &testutil.FakeHabitService{
-		UncheckStepFunc: func(c *gin.Context, _, _ string, _ time.Time) error { return nil },
-		StepStateFunc: func(c *gin.Context, h string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-			return types.HabitStepCheckResponse{HabitID: h, Date: dayOf(date)}, false, nil
+		ToggleStepFunc: func(c *gin.Context, h, _ string, date time.Time, _ bool) (types.HabitStepToggle, error) {
+			return toggle(h, date, false), nil
 		},
 	}
 	router := newHabitRouter(svc)
@@ -342,10 +352,10 @@ func TestHabitSteps_DefaultDate_IsUsersToday(t *testing.T) {
 	}
 	var got time.Time
 	svc := &testutil.FakeHabitService{
-		LocationFunc:  func(c *gin.Context) *time.Location { return loc },
-		CheckStepFunc: func(c *gin.Context, _, _ string, date time.Time) error { got = date; return nil },
-		StepStateFunc: func(c *gin.Context, h string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-			return types.HabitStepCheckResponse{HabitID: h, Date: dayOf(date)}, false, nil
+		LocationFunc: func(c *gin.Context) *time.Location { return loc },
+		ToggleStepFunc: func(c *gin.Context, h, _ string, date time.Time, _ bool) (types.HabitStepToggle, error) {
+			got = date
+			return toggle(h, date, false), nil
 		},
 	}
 	router := newHabitRouter(svc)
@@ -373,11 +383,13 @@ func TestHabitSteps_CheckErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			rec := recordEvents(t)
 			svc := &testutil.FakeHabitService{}
 			if tc.err != nil {
 				err := tc.err
-				svc.CheckStepFunc = func(c *gin.Context, _, _ string, _ time.Time) error { return err }
-				svc.UncheckStepFunc = svc.CheckStepFunc
+				svc.ToggleStepFunc = func(c *gin.Context, _, _ string, _ time.Time, _ bool) (types.HabitStepToggle, error) {
+					return types.HabitStepToggle{}, err
+				}
 			}
 			router := newHabitRouter(svc)
 			for _, method := range []string{http.MethodPost, http.MethodDelete} {
@@ -386,7 +398,98 @@ func TestHabitSteps_CheckErrors(t *testing.T) {
 					t.Errorf("%s: got %d, want %d; body=%s", method, w.Code, tc.status, w.Body.String())
 				}
 			}
+			if n := rec.count(analytics.EventWorkItemCompleted) + rec.count(analytics.EventWorkItemSkipped); n != 0 {
+				t.Errorf("a failed toggle emitted %d completion events", n)
+			}
 		})
+	}
+}
+
+// --- Editing the step list keeps today's completion in step -------------------
+
+func TestHabitSteps_Update_CompletesTodayWhenEditLeavesAllStepsChecked(t *testing.T) {
+	// 23:30 UTC on Nov 2 is already Nov 3 in Auckland.
+	testutil.FreezeTime(t, time.Date(2026, 11, 2, 23, 30, 0, 0, time.UTC))
+	loc, err := time.LoadLocation("Pacific/Auckland")
+	if err != nil {
+		t.Skip("tzdata unavailable")
+	}
+	cases := []struct {
+		name       string
+		created    *types.HabitCompletion
+		syncErr    error
+		wantEvents int
+	}{
+		{"edit left every step checked", &types.HabitCompletion{}, nil, 1},
+		{"nothing to complete", nil, nil, 0},
+		// The edit is already saved by then, so it must still succeed.
+		{"sync fails", nil, types.ErrHabitNotFound, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := recordEvents(t)
+			var syncDate time.Time
+			var order []string
+			svc := &testutil.FakeHabitService{
+				LocationFunc: func(c *gin.Context) *time.Location { return loc },
+				GetFunc: func(c *gin.Context, habitID string) types.Habit {
+					return types.Habit{HabitID: habitID, Title: "old"}
+				},
+				ReplaceStepsFunc: func(c *gin.Context, _ string, steps types.HabitSteps) (types.HabitSteps, error) {
+					order = append(order, "steps")
+					return steps, nil
+				},
+				UpdateFunc: func(c *gin.Context, _ string, h types.Habit) (types.Habit, error) {
+					order = append(order, "update")
+					return h, nil
+				},
+				CompleteIfAllStepsCheckedFunc: func(c *gin.Context, _ string, date time.Time) (*types.HabitCompletion, error) {
+					order = append(order, "sync")
+					syncDate = date
+					return tc.created, tc.syncErr
+				},
+			}
+			router := newHabitRouter(svc)
+
+			steps := []types.HabitStepInput{{Title: "Only step left"}}
+			w := testutil.Do(t, router, http.MethodPatch, "/api/v1/habits/"+uuid.NewString(), testUser, types.UpdateHabitRequest{Steps: &steps})
+			if w.Code != http.StatusOK {
+				t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
+			}
+			if strings.Join(order, ",") != "steps,update,sync" {
+				t.Errorf("call order = %v, want steps, update, then sync", order)
+			}
+			if dayOf(syncDate) != "2026-11-03" {
+				t.Errorf("sync date = %s, want 2026-11-03 (user's today)", dayOf(syncDate))
+			}
+			if n := rec.count(analytics.EventWorkItemCompleted); n != tc.wantEvents {
+				t.Errorf("work_item_completed emitted %d times, want %d", n, tc.wantEvents)
+			}
+		})
+	}
+}
+
+func TestHabitSteps_Update_WithoutSteps_DoesNotSyncCompletion(t *testing.T) {
+	synced := false
+	title := "new title"
+	svc := &testutil.FakeHabitService{
+		GetFunc: func(c *gin.Context, habitID string) types.Habit {
+			return types.Habit{HabitID: habitID, Title: "old"}
+		},
+		UpdateFunc: func(c *gin.Context, _ string, h types.Habit) (types.Habit, error) { return h, nil },
+		CompleteIfAllStepsCheckedFunc: func(c *gin.Context, _ string, _ time.Time) (*types.HabitCompletion, error) {
+			synced = true
+			return nil, nil
+		},
+	}
+	router := newHabitRouter(svc)
+
+	w := testutil.Do(t, router, http.MethodPatch, "/api/v1/habits/"+uuid.NewString(), testUser, types.UpdateHabitRequest{Title: &title})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
+	}
+	if synced {
+		t.Error("an edit that does not touch steps must not touch completion")
 	}
 }
 
@@ -419,7 +522,7 @@ func TestHabitSteps_CompleteEndpoint_ChecksAllSteps(t *testing.T) {
 func TestHabitSteps_UncompleteEndpoint_ClearsAllChecks(t *testing.T) {
 	var cleared time.Time
 	svc := &testutil.FakeHabitService{
-		UncompleteFunc: func(c *gin.Context, _ string, _ time.Time) error { return nil },
+		UncompleteFunc: func(c *gin.Context, _ string, _ time.Time) (bool, error) { return true, nil },
 		ClearStepChecksFunc: func(c *gin.Context, _ string, date time.Time) error {
 			cleared = date
 			return nil
@@ -433,6 +536,34 @@ func TestHabitSteps_UncompleteEndpoint_ClearsAllChecks(t *testing.T) {
 	}
 	if dayOf(cleared) != "2026-11-02" {
 		t.Errorf("ClearStepChecks date = %s, want 2026-11-02", dayOf(cleared))
+	}
+}
+
+func TestHabitSteps_UncompleteEndpoint_EmitsSkippedOnlyWhenARowWasRemoved(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		removed bool
+		want    int
+	}{
+		{"completion removed", true, 1},
+		// A second DELETE for the same day, or the loser of a race.
+		{"nothing to remove", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := recordEvents(t)
+			svc := &testutil.FakeHabitService{
+				UncompleteFunc: func(c *gin.Context, _ string, _ time.Time) (bool, error) { return tc.removed, nil },
+			}
+			router := newHabitRouter(svc)
+
+			w := testutil.Do(t, router, http.MethodDelete, "/api/v1/habits/"+uuid.NewString()+"/complete?date=2026-11-02", testUser, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
+			}
+			if n := rec.count(analytics.EventWorkItemSkipped); n != tc.want {
+				t.Errorf("work_item_skipped emitted %d times, want %d", n, tc.want)
+			}
+		})
 	}
 }
 

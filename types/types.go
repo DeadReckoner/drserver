@@ -1187,6 +1187,18 @@ type HabitStepCheckResponse struct {
 	IsCompleted    bool    `json:"is_completed"`
 }
 
+// HabitStepToggle is the outcome of checking or unchecking one step. The
+// check, the completion state it implies and the change to habit_completions
+// are decided together under one lock, so the caller only has to report what
+// happened.
+type HabitStepToggle struct {
+	State HabitStepCheckResponse
+	// CompletionCreated is set when this call created the habit_completions row.
+	CompletionCreated *HabitCompletion
+	// CompletionRemoved is true when this call deleted the habit_completions row.
+	CompletionRemoved bool
+}
+
 type HabitStatsResponse struct {
 	CurrentStreak     int     `json:"current_streak"`
 	CompletionRate7d  float64 `json:"completion_rate_7d"`

@@ -137,7 +137,9 @@ type HabitService interface {
 	ForDateRange(c *gin.Context, start, end time.Time) (map[string][]types.HabitWithStatus, error)
 
 	Complete(c *gin.Context, habitID string, date time.Time, notes string) (*types.HabitCompletion, error)
-	Uncomplete(c *gin.Context, habitID string, date time.Time) error
+	// Uncomplete removes the completion for a date and reports whether there
+	// was one to remove.
+	Uncomplete(c *gin.Context, habitID string, date time.Time) (removed bool, err error)
 	Completions(c *gin.Context, habitID string, limit int) ([]types.HabitCompletion, error)
 
 	Streak(c *gin.Context, habitID string) (int, error)
@@ -146,11 +148,15 @@ type HabitService interface {
 
 	// Steps (optional per-habit checklist).
 	ReplaceSteps(c *gin.Context, habitID string, steps types.HabitSteps) (types.HabitSteps, error)
-	CheckStep(c *gin.Context, habitID, stepID string, date time.Time) error
-	UncheckStep(c *gin.Context, habitID, stepID string, date time.Time) error
-	// StepState returns the checked steps and completion state for a date;
-	// allChecked is true when the habit has steps and all are checked.
-	StepState(c *gin.Context, habitID string, date time.Time) (state types.HabitStepCheckResponse, allChecked bool, err error)
+	// ToggleStep checks or unchecks one step for a date and, in the same
+	// transaction, creates or removes that day's completion when the change
+	// decides whether every step is checked. The result says which of those
+	// happened.
+	ToggleStep(c *gin.Context, habitID, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error)
+	// CompleteIfAllStepsChecked creates the completion for a date when the
+	// habit has steps, all are checked and none exists yet. It returns nil
+	// when it did nothing. Used after the step list is edited.
+	CompleteIfAllStepsChecked(c *gin.Context, habitID string, date time.Time) (*types.HabitCompletion, error)
 	CheckAllSteps(c *gin.Context, habitID string, date time.Time) error
 	ClearStepChecks(c *gin.Context, habitID string, date time.Time) error
 }
@@ -247,7 +253,7 @@ func (DBHabitService) ForDateRange(c *gin.Context, start, end time.Time) (map[st
 func (DBHabitService) Complete(c *gin.Context, id string, date time.Time, notes string) (*types.HabitCompletion, error) {
 	return database.CompleteHabit(c, id, date, notes)
 }
-func (DBHabitService) Uncomplete(c *gin.Context, id string, date time.Time) error {
+func (DBHabitService) Uncomplete(c *gin.Context, id string, date time.Time) (bool, error) {
 	return database.UncompleteHabit(c, id, date)
 }
 func (DBHabitService) Completions(c *gin.Context, id string, limit int) ([]types.HabitCompletion, error) {
@@ -265,14 +271,11 @@ func (DBHabitService) TotalCompletions(c *gin.Context, id string) (int64, error)
 func (DBHabitService) ReplaceSteps(c *gin.Context, id string, steps types.HabitSteps) (types.HabitSteps, error) {
 	return database.ReplaceHabitSteps(c, id, steps)
 }
-func (DBHabitService) CheckStep(c *gin.Context, id, stepID string, date time.Time) error {
-	return database.CheckHabitStep(c, id, stepID, date)
+func (DBHabitService) ToggleStep(c *gin.Context, id, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error) {
+	return database.SetHabitStepCheck(c, id, stepID, date, checked)
 }
-func (DBHabitService) UncheckStep(c *gin.Context, id, stepID string, date time.Time) error {
-	return database.UncheckHabitStep(c, id, stepID, date)
-}
-func (DBHabitService) StepState(c *gin.Context, id string, date time.Time) (types.HabitStepCheckResponse, bool, error) {
-	return database.GetHabitStepState(c, id, date)
+func (DBHabitService) CompleteIfAllStepsChecked(c *gin.Context, id string, date time.Time) (*types.HabitCompletion, error) {
+	return database.CompleteHabitIfAllStepsChecked(c, id, date)
 }
 func (DBHabitService) CheckAllSteps(c *gin.Context, id string, date time.Time) error {
 	return database.CheckAllHabitSteps(c, id, date)

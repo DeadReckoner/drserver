@@ -4165,7 +4165,9 @@ components:
             list: entries with a `step_id` of this habit keep that id (and
             today's check), entries without one are created, and steps not
             listed are deleted. A `step_id` from another habit is a 400.
-            Existing completions are not changed.
+            Existing completions are never removed. One is added in a single
+            case: if the edit leaves every remaining step checked for the
+            user's today and today is not yet complete, today is completed.
           items:
             $ref: '#/components/schemas/HabitStepInput'
 

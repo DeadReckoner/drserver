@@ -7,13 +7,16 @@ package integration
 // habit_step_checks migration on Postgres.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"dr/server/analytics"
 	"dr/server/api/handlers"
 	"dr/server/database"
 	"dr/server/internal/testutil"
@@ -434,5 +437,228 @@ func TestHabitSteps_JSONNeverNull(t *testing.T) {
 	b, _ := json.Marshal(types.HabitWithStatus{})
 	if !strings.Contains(string(b), `"steps":[]`) || !strings.Contains(string(b), `"checked_step_ids":[]`) {
 		t.Fatalf("zero HabitWithStatus marshals as %s", b)
+	}
+}
+
+// --- Concurrency -----------------------------------------------------------------
+//
+// These fire real requests at the same moment against real Postgres. Before
+// the check, the state read and the completion change shared one transaction
+// under the habit's row lock, each of them failed on some rounds.
+
+// stepEventCounter is an analytics sink that counts events by name.
+type stepEventCounter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (e *stepEventCounter) Send(ev analytics.Event) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.n[ev.EventName]++
+}
+func (e *stepEventCounter) Close(context.Context) error { return nil }
+func (e *stepEventCounter) count(name string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.n[name]
+}
+
+func countStepEvents(t *testing.T) *stepEventCounter {
+	t.Helper()
+	rec := &stepEventCounter{n: map[string]int{}}
+	t.Cleanup(analytics.SetSink(rec))
+	return rec
+}
+
+// toggleResult is one step request's outcome. It is collected inside a
+// goroutine, so nothing here may fail the test directly.
+type toggleResult struct {
+	status int
+	resp   types.HabitStepCheckResponse
+	body   string
+}
+
+// toggleTogether sends every request at the same moment and returns the
+// results in the order given. Each request is {method, stepID}.
+func toggleTogether(t *testing.T, r *gin.Engine, userID, habitID, date string, requests ...[2]string) []toggleResult {
+	t.Helper()
+	results := make([]toggleResult, len(requests))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, req := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			w := testutil.Do(t, r, req[0], "/api/v1/habits/"+habitID+"/steps/"+req[1]+"/check?date="+date, userID, nil)
+			res := toggleResult{status: w.Code, body: w.Body.String()}
+			_ = json.Unmarshal(w.Body.Bytes(), &res.resp)
+			results[i] = res
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, res := range results {
+		if res.status != http.StatusOK {
+			t.Fatalf("request %d (%s %s): status %d; body=%s", i, requests[i][0], requests[i][1], res.status, res.body)
+		}
+	}
+	return results
+}
+
+const raceRounds = 40
+
+func TestHabitSteps_CheckAndUncheckTogether_NeverLeavePartialCredit(t *testing.T) {
+	r := habitStepsRouter()
+	user := createUser(t, "UTC")
+	h := createStepsHabit(t, r, user, "Two steps", "A", "B")
+	a, b := stepIDs(h)[0], stepIDs(h)[1]
+	const day = "2026-11-02"
+
+	for round := 0; round < raceRounds; round++ {
+		// Start from: A checked, B unchecked, not completed.
+		w, _ := checkStep(t, r, http.MethodPost, user, h.HabitID, a, day)
+		mustStatus(t, w, http.StatusOK)
+		w, _ = checkStep(t, r, http.MethodDelete, user, h.HabitID, b, day)
+		mustStatus(t, w, http.StatusOK)
+
+		// Check B and uncheck A at the same moment. Whichever runs first, A
+		// ends unchecked, so the habit must not end completed.
+		results := toggleTogether(t, r, user, h.HabitID, day,
+			[2]string{http.MethodPost, b}, [2]string{http.MethodDelete, a})
+
+		for i, res := range results {
+			if res.resp.IsCompleted && len(res.resp.CheckedStepIDs) != 2 {
+				t.Fatalf("round %d, request %d: completed with %d of 2 steps checked: %s", round, i, len(res.resp.CheckedStepIDs), res.body)
+			}
+		}
+		view := habitForDate(t, r, user, h.HabitID, day)
+		if len(view.CheckedStepIDs) != 1 || view.CheckedStepIDs[0] != b {
+			t.Fatalf("round %d: checked = %v, want only B", round, view.CheckedStepIDs)
+		}
+		if n := completionCount(t, h.HabitID, day); n != 0 || view.IsCompleted {
+			t.Fatalf("round %d: habit is completed (rows=%d, is_completed=%v) with step A unchecked", round, n, view.IsCompleted)
+		}
+	}
+}
+
+func TestHabitSteps_LastTwoChecksTogether_CompleteExactlyOnce(t *testing.T) {
+	rec := countStepEvents(t)
+	r := habitStepsRouter()
+	user := createUser(t, "UTC")
+	h := createStepsHabit(t, r, user, "Two steps", "A", "B")
+	a, b := stepIDs(h)[0], stepIDs(h)[1]
+	const day = "2026-11-02"
+
+	for round := 0; round < raceRounds; round++ {
+		// Both steps checked at the same moment, from nothing checked. Each
+		// request alone sees only part of the list checked unless they are
+		// serialized; the habit must still end completed, once.
+		toggleTogether(t, r, user, h.HabitID, day,
+			[2]string{http.MethodPost, a}, [2]string{http.MethodPost, b})
+
+		view := habitForDate(t, r, user, h.HabitID, day)
+		if n := completionCount(t, h.HabitID, day); n != 1 || !view.IsCompleted || len(view.CheckedStepIDs) != 2 {
+			t.Fatalf("round %d: rows=%d is_completed=%v checked=%v, want completed once with both checked", round, n, view.IsCompleted, view.CheckedStepIDs)
+		}
+		if got := rec.count(analytics.EventWorkItemCompleted); got != round+1 {
+			t.Fatalf("round %d: work_item_completed emitted %d times in total, want %d", round, got, round+1)
+		}
+
+		// Back to nothing checked for the next round.
+		for _, id := range []string{a, b} {
+			w, _ := checkStep(t, r, http.MethodDelete, user, h.HabitID, id, day)
+			mustStatus(t, w, http.StatusOK)
+		}
+	}
+}
+
+func TestHabitSteps_TwoUnchecksTogether_EmitOneSkipped(t *testing.T) {
+	rec := countStepEvents(t)
+	r := habitStepsRouter()
+	user := createUser(t, "UTC")
+	h := createStepsHabit(t, r, user, "Two steps", "A", "B")
+	a, b := stepIDs(h)[0], stepIDs(h)[1]
+	const day = "2026-11-02"
+
+	for round := 0; round < raceRounds; round++ {
+		// Complete the habit, one step at a time.
+		for _, id := range []string{a, b} {
+			w, _ := checkStep(t, r, http.MethodPost, user, h.HabitID, id, day)
+			mustStatus(t, w, http.StatusOK)
+		}
+		if n := completionCount(t, h.HabitID, day); n != 1 {
+			t.Fatalf("round %d: setup left %d completions, want 1", round, n)
+		}
+
+		// Uncheck both at the same moment. Only one request removes the
+		// completion, so only one may report it.
+		toggleTogether(t, r, user, h.HabitID, day,
+			[2]string{http.MethodDelete, a}, [2]string{http.MethodDelete, b})
+
+		if n := completionCount(t, h.HabitID, day); n != 0 {
+			t.Fatalf("round %d: %d completions left after unchecking both steps", round, n)
+		}
+		if got := rec.count(analytics.EventWorkItemSkipped); got != round+1 {
+			t.Fatalf("round %d: work_item_skipped emitted %d times in total, want %d (one per completion removed)", round, got, round+1)
+		}
+	}
+	if done, skipped := rec.count(analytics.EventWorkItemCompleted), rec.count(analytics.EventWorkItemSkipped); done != skipped {
+		t.Errorf("completed=%d skipped=%d: every completion was undone, so they must net to zero", done, skipped)
+	}
+}
+
+// --- Editing the step list ---------------------------------------------------------
+
+func TestHabitSteps_RemovingTheOnlyUncheckedStep_CompletesToday(t *testing.T) {
+	rec := countStepEvents(t)
+	r := habitStepsRouter()
+	user := createUser(t, "UTC")
+	h := createStepsHabit(t, r, user, "Morning routine", "Hydrate", "Journal")
+	hydrate, journal := h.Steps[0], h.Steps[1]
+	today := time.Now().UTC().Format("2006-01-02")
+
+	// Today: Hydrate checked, Journal not. No date param, so the server uses
+	// the user's today, the same day the edit below brings in line.
+	w, resp := checkStep(t, r, http.MethodPost, user, h.HabitID, hydrate.StepID, "")
+	mustStatus(t, w, http.StatusOK)
+	if resp.IsCompleted || resp.Date != today {
+		t.Fatalf("after one of two steps: %+v (today=%s)", resp, today)
+	}
+
+	// An edit that keeps both steps changes nothing about completion.
+	both := []types.HabitStepInput{
+		{StepID: &hydrate.StepID, Title: "Hydrate"},
+		{StepID: &journal.StepID, Title: "Journal (5 min)"},
+	}
+	w = testutil.Do(t, r, http.MethodPatch, "/api/v1/habits/"+h.HabitID, user, types.UpdateHabitRequest{Steps: &both})
+	mustStatus(t, w, http.StatusOK)
+	if n := completionCount(t, h.HabitID, today); n != 0 {
+		t.Fatalf("an edit with a step still unchecked created %d completions", n)
+	}
+
+	// Remove Journal, the only unchecked step. Every remaining step is now
+	// checked, so today must count as complete without another tap.
+	onlyHydrate := []types.HabitStepInput{{StepID: &hydrate.StepID, Title: "Hydrate"}}
+	w = testutil.Do(t, r, http.MethodPatch, "/api/v1/habits/"+h.HabitID, user, types.UpdateHabitRequest{Steps: &onlyHydrate})
+	mustStatus(t, w, http.StatusOK)
+
+	if n := completionCount(t, h.HabitID, today); n != 1 {
+		t.Fatalf("want 1 completion for today after removing the only unchecked step, got %d", n)
+	}
+	view := habitForDate(t, r, user, h.HabitID, today)
+	if !view.IsCompleted || len(view.Steps) != 1 || len(view.CheckedStepIDs) != 1 {
+		t.Errorf("today after the edit: %+v", view)
+	}
+	if got := rec.count(analytics.EventWorkItemCompleted); got != 1 {
+		t.Errorf("work_item_completed emitted %d times, want 1", got)
+	}
+
+	// Saving the same list again must not complete or report it a second time.
+	w = testutil.Do(t, r, http.MethodPatch, "/api/v1/habits/"+h.HabitID, user, types.UpdateHabitRequest{Steps: &onlyHydrate})
+	mustStatus(t, w, http.StatusOK)
+	if n, got := completionCount(t, h.HabitID, today), rec.count(analytics.EventWorkItemCompleted); n != 1 || got != 1 {
+		t.Errorf("after a repeat edit: completions=%d events=%d, want 1 and 1", n, got)
 	}
 }
