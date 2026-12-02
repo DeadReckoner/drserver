@@ -451,6 +451,9 @@ func (h *HabitHandler) CompleteHabit(c *gin.Context) {
 
 	log.Info(ctx, "CompleteHabit: marking habit complete", habitID, "for date", date.Format("2006-01-02"))
 
+	// A habit with steps is complete exactly when every step is checked, so
+	// completing it directly (older app builds, other devices) also checks
+	// them all. The service does both in one transaction.
 	completion, err := h.completeOccurrence(c, habitID, date, req.Notes)
 	if err != nil {
 		if err == types.ErrAlreadyCompleted {
@@ -458,16 +461,14 @@ func (h *HabitHandler) CompleteHabit(c *gin.Context) {
 			utils.BadRequestResponse(c, "habit already completed for this date")
 			return
 		}
+		if errors.Is(err, types.ErrHabitNotFound) {
+			log.Warn(ctx, "CompleteHabit: habit not found", habitID)
+			utils.NotFoundResponse(c, "Habit")
+			return
+		}
 		log.Error(ctx, "CompleteHabit: failed to complete habit", err)
 		utils.InternalErrorResponse(c, err)
 		return
-	}
-
-	// A habit with steps is complete exactly when every step is checked, so
-	// completing it directly (older app builds, other devices) checks them
-	// all. No-op for habits without steps.
-	if err := h.service.CheckAllSteps(c, habitID, date); err != nil {
-		log.Error(ctx, "CompleteHabit: failed to check habit steps", err)
 	}
 
 	utils.DataResponse(c, http.StatusCreated, completion)
@@ -551,17 +552,12 @@ func (h *HabitHandler) UncompleteHabit(c *gin.Context) {
 
 	log.Info(ctx, "UncompleteHabit: removing completion", habitID, "for date", date.Format("2006-01-02"))
 
+	// A habit can't be incomplete with every step checked, so the service
+	// clears the day's step checks in the same transaction.
 	if err := h.uncompleteOccurrence(c, habitID, date); err != nil {
 		log.Error(ctx, "UncompleteHabit: failed to uncomplete habit", err)
 		utils.InternalErrorResponse(c, err)
 		return
-	}
-
-	// A habit can't be complete while a step is unchecked, and can't be
-	// incomplete with every step checked: clear the day's checks. No-op for
-	// habits without steps.
-	if err := h.service.ClearStepChecks(c, habitID, date); err != nil {
-		log.Error(ctx, "UncompleteHabit: failed to clear habit step checks", err)
 	}
 
 	utils.MessageResponse(c, http.StatusOK, "Completion removed successfully")

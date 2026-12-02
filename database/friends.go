@@ -215,6 +215,12 @@ func GetFriendProfile(c *gin.Context, friendUserID string) (types.User, []types.
 		Preload("Completions").
 		Find(&habits)
 
+	// Every habit serializes a "steps" list, so it has to be the real one:
+	// without this an anchor would be told the habit has no steps.
+	if err := AttachHabitSteps(habits); err != nil {
+		return types.User{}, nil, nil, err
+	}
+
 	return friendUser, roadmaps, habits, nil
 }
 
@@ -540,6 +546,10 @@ func GetAnchoring(c *gin.Context, dayStart, dayEnd time.Time) ([]types.User, []t
 			return db.Where("date >= ? AND date < ?", dayStart, dayEnd)
 		}).
 		Find(&habits).Error; err != nil {
+		return nil, nil, nil, nil, err
+	}
+	// Every habit serializes a "steps" list, so it has to be the real one.
+	if err := AttachHabitSteps(habits); err != nil {
 		return nil, nil, nil, nil, err
 	}
 

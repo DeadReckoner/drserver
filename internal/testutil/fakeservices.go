@@ -189,8 +189,6 @@ type FakeHabitService struct {
 	ToggleStepFunc   func(c *gin.Context, habitID, stepID string, date time.Time, checked bool) (types.HabitStepToggle, error)
 	// CompleteIfAllStepsCheckedFunc defaults to "did nothing" when unset.
 	CompleteIfAllStepsCheckedFunc func(c *gin.Context, habitID string, date time.Time) (*types.HabitCompletion, error)
-	CheckAllStepsFunc             func(c *gin.Context, habitID string, date time.Time) error
-	ClearStepChecksFunc           func(c *gin.Context, habitID string, date time.Time) error
 }
 
 var _ handlers.HabitService = (*FakeHabitService)(nil)
@@ -308,19 +306,4 @@ func (f *FakeHabitService) CompleteIfAllStepsChecked(c *gin.Context, id string, 
 		return nil, nil
 	}
 	return f.CompleteIfAllStepsCheckedFunc(c, id, date)
-}
-
-// CheckAllSteps and ClearStepChecks default to no-ops: POST/DELETE
-// /complete call them on every habit, and most tests don't care about steps.
-func (f *FakeHabitService) CheckAllSteps(c *gin.Context, id string, date time.Time) error {
-	if f.CheckAllStepsFunc == nil {
-		return nil
-	}
-	return f.CheckAllStepsFunc(c, id, date)
-}
-func (f *FakeHabitService) ClearStepChecks(c *gin.Context, id string, date time.Time) error {
-	if f.ClearStepChecksFunc == nil {
-		return nil
-	}
-	return f.ClearStepChecksFunc(c, id, date)
 }

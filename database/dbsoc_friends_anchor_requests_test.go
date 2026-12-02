@@ -323,6 +323,12 @@ func TestGetAnchoring_HappyPath_DedupedOwnersAndDayWindow(t *testing.T) {
 		WithArgs(dbsocDayStart, dbsocDayEnd, dbsocHabitID).
 		WillReturnRows(sqlmock.NewRows([]string{"completion_id", "habit_id", "user_id", "date"}).
 			AddRow("comp1", dbsocHabitID, dbsocFriendID, dbsocDayStart))
+	// The habit's checklist steps come with it, in position order.
+	mock.ExpectQuery(`SELECT \* FROM "habit_steps" WHERE habit_id IN \(\$1\) ORDER BY habit_id, position ASC, created_at ASC`).
+		WithArgs(dbsocHabitID).
+		WillReturnRows(sqlmock.NewRows([]string{"step_id", "habit_id", "title", "position"}).
+			AddRow("5e500000-0000-0000-0000-000000000001", dbsocHabitID, "Open the book", 0).
+			AddRow("5e500000-0000-0000-0000-000000000002", dbsocHabitID, "Read", 1))
 	// Owner IDs are deduped and sorted before the IN query.
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id IN \(\$1,\$2\)`).
 		WithArgs(dbsocFriendID, dbsocOtherID).
@@ -341,6 +347,8 @@ func TestGetAnchoring_HappyPath_DedupedOwnersAndDayWindow(t *testing.T) {
 	assert.Empty(t, tasks)
 	require.Len(t, habits, 1)
 	require.Len(t, habits[0].Completions, 1, "same-day completion attached so the caller can tell the habit was done")
+	require.Len(t, habits[0].Steps, 2, "an anchor is shown the habit's real steps, not an empty list")
+	assert.Equal(t, "Open the book", habits[0].Steps[0].Title)
 }
 
 func TestAcceptAnchorRequest_NotFound(t *testing.T) {

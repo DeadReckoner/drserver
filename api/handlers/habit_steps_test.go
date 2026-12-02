@@ -493,49 +493,27 @@ func TestHabitSteps_Update_WithoutSteps_DoesNotSyncCompletion(t *testing.T) {
 	}
 }
 
-// --- Existing complete / uncomplete keep steps in sync ------------------------
+// --- Existing complete / uncomplete -------------------------------------------
+//
+// POST and DELETE /complete change the completion and the day's step checks
+// together inside the service (one transaction); that is covered against
+// Postgres in test/integration. Here: what the handler does with the answer.
 
-func TestHabitSteps_CompleteEndpoint_ChecksAllSteps(t *testing.T) {
-	var checkedAll time.Time
+func TestHabitSteps_CompleteEndpoint_ForeignHabit_Returns404(t *testing.T) {
+	rec := recordEvents(t)
 	svc := &testutil.FakeHabitService{
 		CompleteFunc: func(c *gin.Context, _ string, _ time.Time, _ string) (*types.HabitCompletion, error) {
-			return &types.HabitCompletion{}, nil
-		},
-		CheckAllStepsFunc: func(c *gin.Context, _ string, date time.Time) error {
-			checkedAll = date
-			return nil
+			return nil, types.ErrHabitNotFound
 		},
 	}
 	router := newHabitRouter(svc)
 
-	target := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
-	w := testutil.Do(t, router, http.MethodPost, "/api/v1/habits/"+uuid.NewString()+"/complete", testUser,
-		types.CompleteHabitRequest{Date: &target})
-	if w.Code != http.StatusCreated {
-		t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
+	w := testutil.Do(t, router, http.MethodPost, "/api/v1/habits/"+uuid.NewString()+"/complete", testUser, nil)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status: got %d, want 404; body=%s", w.Code, w.Body.String())
 	}
-	if !checkedAll.Equal(target) {
-		t.Errorf("CheckAllSteps date = %v, want %v", checkedAll, target)
-	}
-}
-
-func TestHabitSteps_UncompleteEndpoint_ClearsAllChecks(t *testing.T) {
-	var cleared time.Time
-	svc := &testutil.FakeHabitService{
-		UncompleteFunc: func(c *gin.Context, _ string, _ time.Time) (bool, error) { return true, nil },
-		ClearStepChecksFunc: func(c *gin.Context, _ string, date time.Time) error {
-			cleared = date
-			return nil
-		},
-	}
-	router := newHabitRouter(svc)
-
-	w := testutil.Do(t, router, http.MethodDelete, "/api/v1/habits/"+uuid.NewString()+"/complete?date=2026-11-02", testUser, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status: got %d; body=%s", w.Code, w.Body.String())
-	}
-	if dayOf(cleared) != "2026-11-02" {
-		t.Errorf("ClearStepChecks date = %s, want 2026-11-02", dayOf(cleared))
+	if n := rec.count(analytics.EventWorkItemCompleted); n != 0 {
+		t.Errorf("a refused completion emitted %d work_item_completed events", n)
 	}
 }
 
