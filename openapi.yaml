@@ -1505,6 +1505,7 @@ paths:
   /api/v1/habits/{habitid}/complete:
     post:
       summary: Complete habit for a date
+      description: On a habit with steps, also checks every step for that date.
       tags: [Habits]
       parameters:
         - name: habitid
@@ -1547,6 +1548,7 @@ paths:
 
     delete:
       summary: Uncomplete habit (remove completion)
+      description: On a habit with steps, also clears every step check for that date.
       tags: [Habits]
       parameters:
         - name: habitid
@@ -1571,6 +1573,65 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
+
+  /api/v1/habits/{habitid}/steps/{stepid}/check:
+    parameters:
+      - name: habitid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: stepid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: date
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Occurrence date (defaults to today in the user's timezone)
+        example: "2024-01-15"
+    post:
+      summary: Check a habit step for a date
+      description: |
+        Idempotent. When every step of the habit is then checked and no
+        completion exists, the habit is completed exactly as by
+        `POST /habits/{habitid}/complete`. Partial checks never create a
+        completion.
+      tags: [Habits]
+      responses:
+        '200':
+          description: Step checked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HabitStepCheckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      summary: Uncheck a habit step for a date
+      description: |
+        Idempotent. If the habit was completed for that date, the completion
+        is removed exactly as by `DELETE /habits/{habitid}/complete`.
+      tags: [Habits]
+      responses:
+        '200':
+          description: Step unchecked (is_completed is false)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HabitStepCheckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /api/v1/habits/{habitid}/completions:
     get:
@@ -3941,6 +4002,13 @@ components:
           type: boolean
           description: Whether the habit is archived
           example: false
+        steps:
+          type: array
+          description: |
+            Optional checklist, ordered by position. Always present; `[]` when
+            the habit has no steps (never null).
+          items:
+            $ref: '#/components/schemas/HabitStep'
         created_at:
           type: string
           format: date-time
@@ -3949,6 +4017,55 @@ components:
           type: string
           format: date-time
           example: "2024-01-01T00:00:00Z"
+
+    HabitStep:
+      type: object
+      properties:
+        step_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          example: "Hydrate"
+        position:
+          type: integer
+          description: 0-based display order
+          example: 0
+
+    HabitStepInput:
+      type: object
+      required: [title]
+      properties:
+        step_id:
+          type: string
+          format: uuid
+          description: Existing step of this habit to keep (update only). Omit to create a new step.
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Trimmed; must be 1-200 characters
+          example: "Hydrate"
+
+    HabitStepCheckResponse:
+      type: object
+      properties:
+        habit_id:
+          type: string
+          format: uuid
+        date:
+          type: string
+          format: date
+          example: "2024-01-15"
+        checked_step_ids:
+          type: array
+          description: Every step checked for this date after the change
+          items:
+            type: string
+            format: uuid
+        is_completed:
+          type: boolean
+          description: Whether a completion exists for this date
 
     CreateHabitRequest:
       type: object
@@ -3995,6 +4112,14 @@ components:
           format: date-time
           description: Optional end date for the habit
           example: null
+        steps:
+          type: array
+          maxItems: 20
+          description: |
+            Optional checklist. Array order sets position. Omitted or `[]`
+            means no steps. `step_id` must not be sent on create.
+          items:
+            $ref: '#/components/schemas/HabitStepInput'
 
     UpdateHabitRequest:
       type: object
@@ -4032,6 +4157,19 @@ components:
           type: string
           format: date-time
           example: "2024-12-31T23:59:59Z"
+        steps:
+          type: array
+          maxItems: 20
+          description: |
+            Omit to leave steps unchanged. When present, replaces the whole
+            list: entries with a `step_id` of this habit keep that id (and
+            today's check), entries without one are created, and steps not
+            listed are deleted. A `step_id` from another habit is a 400.
+            Existing completions are never removed. One is added in a single
+            case: if the edit leaves every remaining step checked for the
+            user's today and today is not yet complete, today is completed.
+          items:
+            $ref: '#/components/schemas/HabitStepInput'
 
     HabitCompletion:
       type: object
@@ -4085,6 +4223,12 @@ components:
               nullable: true
               description: Timestamp when completed (null if not completed)
               example: "2024-01-15T08:30:00Z"
+            checked_step_ids:
+              type: array
+              description: Steps checked for the queried date. `[]` when none (never null).
+              items:
+                type: string
+                format: uuid
 
     HabitStats:
       type: object

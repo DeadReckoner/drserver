@@ -523,9 +523,9 @@ func TestHabit_Complete_AlreadyCompleted_Returns400(t *testing.T) {
 func TestHabit_Uncomplete_DateParamPlumbed(t *testing.T) {
 	var gotDate time.Time
 	svc := &testutil.FakeHabitService{
-		UncompleteFunc: func(c *gin.Context, _ string, date time.Time) error {
+		UncompleteFunc: func(c *gin.Context, _ string, date time.Time) (bool, error) {
 			gotDate = date
-			return nil
+			return true, nil
 		},
 	}
 	router := newHabitRouter(svc)

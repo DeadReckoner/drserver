@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
 /******************************************************************************
@@ -939,6 +942,12 @@ type Habit struct {
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 
 	Completions []HabitCompletion `gorm:"foreignKey:HabitID" json:"completions,omitempty"`
+
+	// Steps is the habit's optional checklist, ordered by position. It is
+	// loaded and saved by hand (database.AttachHabitSteps /
+	// ReplaceHabitSteps), never by GORM's association handling, so the habit
+	// Create/Updates calls cannot touch the habit_steps table by accident.
+	Steps HabitSteps `gorm:"-" json:"steps"`
 }
 
 func (Habit) TableName() string {
@@ -1008,14 +1017,15 @@ func (HabitCompletion) TableName() string {
 // Habit request/response types
 
 type CreateHabitRequest struct {
-	Title          string         `json:"title" binding:"required"`
-	Description    string         `json:"description"`
-	RecurrenceType RecurrenceType `json:"recurrence_type" binding:"required"`
-	DaysOfWeek     int            `json:"days_of_week"`
-	DayOfMonth     *int           `json:"day_of_month"`
-	DueDate        *time.Time     `json:"due_date"`
-	StartDate      *time.Time     `json:"start_date"`
-	EndDate        *time.Time     `json:"end_date"`
+	Title          string           `json:"title" binding:"required"`
+	Steps          []HabitStepInput `json:"steps"`
+	Description    string           `json:"description"`
+	RecurrenceType RecurrenceType   `json:"recurrence_type" binding:"required"`
+	DaysOfWeek     int              `json:"days_of_week"`
+	DayOfMonth     *int             `json:"day_of_month"`
+	DueDate        *time.Time       `json:"due_date"`
+	StartDate      *time.Time       `json:"start_date"`
+	EndDate        *time.Time       `json:"end_date"`
 }
 
 func (r *CreateHabitRequest) Validate() error {
@@ -1051,6 +1061,9 @@ type UpdateHabitRequest struct {
 	StartDate      *time.Time      `json:"start_date,omitempty"`
 	EndDate        *time.Time      `json:"end_date,omitempty"`
 	Archived       *bool           `json:"archived,omitempty"`
+	// Steps, when present, replaces the habit's whole step list. Absent (or
+	// null) leaves the steps unchanged.
+	Steps *[]HabitStepInput `json:"steps,omitempty"`
 }
 
 type CompleteHabitRequest struct {
@@ -1062,6 +1075,128 @@ type HabitWithStatus struct {
 	Habit
 	IsCompleted bool       `json:"is_completed"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	// CheckedStepIDs are the steps checked for this occurrence's date.
+	CheckedStepIDs StepIDs `json:"checked_step_ids"`
+}
+
+// =============================================================================
+// Habit steps (optional per-habit checklist)
+// =============================================================================
+
+// MaxHabitSteps caps how many steps one habit may have.
+const MaxHabitSteps = 20
+
+// MaxHabitStepTitleLength is the longest a (trimmed) step title may be, in
+// characters. Mirrors the habit_steps.title check constraint.
+const MaxHabitStepTitleLength = 200
+
+// HabitStep is one checklist item on a habit. Check state is not stored here:
+// it lives per date in habit_step_checks so it resets every occurrence.
+type HabitStep struct {
+	StepID    string    `gorm:"type:uuid;primaryKey;default:gen_random_uuid()" json:"step_id"`
+	HabitID   string    `gorm:"type:uuid;not null" json:"-"`
+	Title     string    `gorm:"not null" json:"title"`
+	Position  int       `gorm:"not null" json:"position"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"-"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"-"`
+}
+
+func (HabitStep) TableName() string {
+	return "habit_steps"
+}
+
+// HabitSteps marshals a nil slice as [] so habit responses never carry
+// "steps": null.
+type HabitSteps []HabitStep
+
+func (s HabitSteps) MarshalJSON() ([]byte, error) {
+	if s == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]HabitStep(s))
+}
+
+// StepIDs marshals a nil slice as [] so "checked_step_ids" is never null.
+type StepIDs []string
+
+func (s StepIDs) MarshalJSON() ([]byte, error) {
+	if s == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]string(s))
+}
+
+// HabitStepCheck records that a step was checked for one occurrence (date) of
+// its habit. Date has the same meaning as HabitCompletion.Date.
+type HabitStepCheck struct {
+	HabitID   string    `gorm:"type:uuid;not null" json:"habit_id"`
+	StepID    string    `gorm:"type:uuid;primaryKey" json:"step_id"`
+	UserID    string    `gorm:"type:uuid;not null" json:"user_id"`
+	Date      time.Time `gorm:"type:date;primaryKey" json:"date"`
+	CheckedAt time.Time `gorm:"not null;default:now()" json:"checked_at"`
+}
+
+func (HabitStepCheck) TableName() string {
+	return "habit_step_checks"
+}
+
+// HabitStepInput is one entry of the "steps" array on habit create/update.
+// StepID, when set, names an existing step of the same habit to keep.
+type HabitStepInput struct {
+	StepID *string `json:"step_id,omitempty"`
+	Title  string  `json:"title"`
+}
+
+// ValidateHabitStepInputs checks the shape of a steps list (count, titles,
+// step_id format and uniqueness) and returns it as HabitSteps with titles
+// trimmed and positions set from array order. Whether a step_id really
+// belongs to the habit is checked by the database layer.
+func ValidateHabitStepInputs(in []HabitStepInput) (HabitSteps, error) {
+	if len(in) > MaxHabitSteps {
+		return nil, ErrTooManyHabitSteps
+	}
+	out := make(HabitSteps, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for i, s := range in {
+		title := strings.TrimSpace(s.Title)
+		if n := utf8.RuneCountInString(title); n < 1 || n > MaxHabitStepTitleLength {
+			return nil, ErrInvalidHabitStepTitle
+		}
+		step := HabitStep{Title: title, Position: i}
+		if s.StepID != nil {
+			id := strings.ToLower(strings.TrimSpace(*s.StepID))
+			if _, err := uuid.Parse(id); err != nil || id == "" {
+				return nil, ErrInvalidHabitStep
+			}
+			if seen[id] {
+				return nil, ErrDuplicateHabitStep
+			}
+			seen[id] = true
+			step.StepID = id
+		}
+		out = append(out, step)
+	}
+	return out, nil
+}
+
+// HabitStepCheckResponse is returned by the step check/uncheck endpoints.
+type HabitStepCheckResponse struct {
+	HabitID        string  `json:"habit_id"`
+	Date           string  `json:"date"` // YYYY-MM-DD
+	CheckedStepIDs StepIDs `json:"checked_step_ids"`
+	IsCompleted    bool    `json:"is_completed"`
+}
+
+// HabitStepToggle is the outcome of checking or unchecking one step. The
+// check, the completion state it implies and the change to habit_completions
+// are decided together under one lock, so the caller only has to report what
+// happened.
+type HabitStepToggle struct {
+	State HabitStepCheckResponse
+	// CompletionCreated is set when this call created the habit_completions row.
+	CompletionCreated *HabitCompletion
+	// CompletionRemoved is true when this call deleted the habit_completions row.
+	CompletionRemoved bool
 }
 
 type HabitStatsResponse struct {
@@ -1088,6 +1223,11 @@ var (
 	ErrInvalidDayOfMonth     = HabitError{"day_of_month must be between 1 and 31"}
 	ErrHabitNotFound         = HabitError{"habit not found"}
 	ErrAlreadyCompleted      = HabitError{"habit already completed for this date"}
+	ErrHabitStepNotFound     = HabitError{"habit step not found"}
+	ErrTooManyHabitSteps     = HabitError{"a habit can have at most 20 steps"}
+	ErrInvalidHabitStepTitle = HabitError{"step title must be 1 to 200 characters"}
+	ErrInvalidHabitStep      = HabitError{"step_id does not belong to this habit"}
+	ErrDuplicateHabitStep    = HabitError{"step_id appears more than once"}
 )
 
 /******************************************************************************

@@ -377,14 +377,17 @@ func CompleteHabit(c *gin.Context, habitID string, date time.Time, notes string)
 	return &completion, nil
 }
 
-// UncompleteHabit removes a completion for a specific date
-func UncompleteHabit(c *gin.Context, habitID string, date time.Time) error {
+// UncompleteHabit removes a completion for a specific date. It reports whether
+// a row was actually removed, so callers emit the matching analytics event
+// once: of two requests racing to uncomplete the same day, only one removes
+// anything.
+func UncompleteHabit(c *gin.Context, habitID string, date time.Time) (bool, error) {
 	ctx := c.Request.Context()
 
 	userID, exists := c.Get("user_id")
 	if !exists || userID == "" {
 		log.Error(ctx, "UncompleteHabit: missing or invalid user_id")
-		return types.ErrHabitNotFound
+		return false, types.ErrHabitNotFound
 	}
 
 	// Normalize date to start of day in UTC
@@ -398,11 +401,11 @@ func UncompleteHabit(c *gin.Context, habitID string, date time.Time) error {
 
 	if result.Error != nil {
 		log.Error(ctx, "UncompleteHabit: database error", result.Error)
-		return result.Error
+		return false, result.Error
 	}
 
 	log.Info(ctx, "Habit uncompleted successfully", habitID)
-	return nil
+	return result.RowsAffected > 0, nil
 }
 
 // GetCompletions retrieves completion history for a habit

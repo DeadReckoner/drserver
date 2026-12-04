@@ -8,6 +8,7 @@ import (
 	"dr/server/log"
 	"dr/server/notifications"
 	"dr/server/types"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -54,6 +55,23 @@ func (h *HabitHandler) CreateHabit(c *gin.Context) {
 		return
 	}
 
+	steps, err := types.ValidateHabitStepInputs(req.Steps)
+	if err != nil {
+		log.Warn(ctx, "CreateHabit: invalid steps", err.Error())
+		utils.BadRequestResponse(c, err.Error())
+		return
+	}
+	// A new habit has no steps yet, so any step_id must belong to another
+	// habit.
+	for _, s := range steps {
+		if s.StepID != "" {
+			utils.BadRequestResponse(c, types.ErrInvalidHabitStep.Error())
+			return
+		}
+	}
+
+	// Steps are part of the one habit: they are not counted against the
+	// free-plan habit limit.
 	userID := c.GetString("user_id")
 	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
 		return database.CheckCreateHabit(userID)
@@ -77,6 +95,7 @@ func (h *HabitHandler) CreateHabit(c *gin.Context) {
 		DueDate:        req.DueDate,
 		StartDate:      startDate,
 		EndDate:        req.EndDate,
+		Steps:          steps,
 	}
 
 	log.Info(ctx, "CreateHabit: creating habit", req.Title)
@@ -84,6 +103,10 @@ func (h *HabitHandler) CreateHabit(c *gin.Context) {
 	// Create habit in database
 	createdHabit, err := h.service.Create(c, habit)
 	if err != nil {
+		if isHabitStepValidationError(err) {
+			utils.BadRequestResponse(c, err.Error())
+			return
+		}
 		log.Error(ctx, "CreateHabit: failed to create habit", err)
 		utils.InternalErrorResponse(c, err)
 		return
@@ -259,6 +282,16 @@ func (h *HabitHandler) UpdateHabit(c *gin.Context) {
 		return
 	}
 
+	var steps types.HabitSteps
+	if req.Steps != nil {
+		var err error
+		if steps, err = types.ValidateHabitStepInputs(*req.Steps); err != nil {
+			log.Warn(ctx, "UpdateHabit: invalid steps", err.Error())
+			utils.BadRequestResponse(c, err.Error())
+			return
+		}
+	}
+
 	log.Info(ctx, "UpdateHabit: updating habit", habitID)
 
 	// First, get the existing habit to preserve fields not being updated
@@ -298,12 +331,48 @@ func (h *HabitHandler) UpdateHabit(c *gin.Context) {
 		existingHabit.Archived = *req.Archived
 	}
 
+	// A present "steps" replaces the whole list. Done before the field update
+	// so an invalid step_id is rejected before anything else changes.
+	// Existing habit_completions rows are left alone.
+	if req.Steps != nil {
+		if _, err := h.service.ReplaceSteps(c, habitID, steps); err != nil {
+			if isHabitStepValidationError(err) {
+				utils.BadRequestResponse(c, err.Error())
+				return
+			}
+			if errors.Is(err, types.ErrHabitNotFound) {
+				utils.NotFoundResponse(c, "Habit")
+				return
+			}
+			log.Error(ctx, "UpdateHabit: failed to save steps", err)
+			utils.InternalErrorResponse(c, err)
+			return
+		}
+	}
+
 	// Update habit in database
 	updatedHabit, err := h.service.Update(c, habitID, existingHabit)
 	if err != nil {
 		log.Error(ctx, "UpdateHabit: failed to update habit", err)
 		utils.InternalErrorResponse(c, err)
 		return
+	}
+
+	// Removing the only unchecked step leaves every remaining step checked
+	// without anyone checking a step, so nothing else would complete the
+	// habit, and the app has no manual complete button for a habit with
+	// steps. Bring today in line. Other days and existing completions are
+	// left alone. A failure here must not fail the edit, which has already
+	// been saved.
+	if req.Steps != nil {
+		y, m, d := types.Now().In(h.service.Location(c)).Date()
+		today := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		completion, err := h.service.CompleteIfAllStepsChecked(c, habitID, today)
+		if err != nil {
+			log.Error(ctx, "UpdateHabit: failed to sync completion after step edit", err)
+		} else if completion != nil {
+			emitHabitCompleted(c, habitID, today)
+		}
 	}
 
 	utils.DataResponse(c, http.StatusOK, updatedHabit)
@@ -382,11 +451,19 @@ func (h *HabitHandler) CompleteHabit(c *gin.Context) {
 
 	log.Info(ctx, "CompleteHabit: marking habit complete", habitID, "for date", date.Format("2006-01-02"))
 
-	completion, err := h.service.Complete(c, habitID, date, req.Notes)
+	// A habit with steps is complete exactly when every step is checked, so
+	// completing it directly (older app builds, other devices) also checks
+	// them all. The service does both in one transaction.
+	completion, err := h.completeOccurrence(c, habitID, date, req.Notes)
 	if err != nil {
 		if err == types.ErrAlreadyCompleted {
 			log.Warn(ctx, "CompleteHabit: habit already completed", habitID)
 			utils.BadRequestResponse(c, "habit already completed for this date")
+			return
+		}
+		if errors.Is(err, types.ErrHabitNotFound) {
+			log.Warn(ctx, "CompleteHabit: habit not found", habitID)
+			utils.NotFoundResponse(c, "Habit")
 			return
 		}
 		log.Error(ctx, "CompleteHabit: failed to complete habit", err)
@@ -394,18 +471,65 @@ func (h *HabitHandler) CompleteHabit(c *gin.Context) {
 		return
 	}
 
+	utils.DataResponse(c, http.StatusCreated, completion)
+	log.Info(ctx, "CompleteHabit: habit completed successfully", habitID)
+}
+
+// completeOccurrence creates the habit_completions row for one date and emits
+// work_item_completed. Used by POST /complete.
+func (h *HabitHandler) completeOccurrence(c *gin.Context, habitID string, date time.Time, notes string) (*types.HabitCompletion, error) {
+	completion, err := h.service.Complete(c, habitID, date, notes)
+	if err != nil {
+		return nil, err
+	}
+	emitHabitCompleted(c, habitID, date)
+	return completion, nil
+}
+
+// emitHabitCompleted reports that one occurrence of a habit was completed.
+// Call it only when a habit_completions row was actually created.
+func emitHabitCompleted(c *gin.Context, habitID string, date time.Time) {
 	// occurrence_id, not just habit_id: what was completed is one scheduled day
 	// of this habit, and the completion rate needs that granularity to mean
 	// anything. See analytics.OccurrenceID.
-	analytics.Emit(ctx, analytics.EventWorkItemCompleted, analytics.Props(
+	analytics.Emit(c.Request.Context(), analytics.EventWorkItemCompleted, analytics.Props(
 		"work_item_id", habitID,
 		"occurrence_id", analytics.OccurrenceID(habitID, date),
 		"item_type", analytics.ItemTypeHabit,
 		"scheduled_date", date.Format("2006-01-02"),
 	))
+}
 
-	utils.DataResponse(c, http.StatusCreated, completion)
-	log.Info(ctx, "CompleteHabit: habit completed successfully", habitID)
+// uncompleteOccurrence removes the completion for one date and, if there was
+// one to remove, emits work_item_skipped (reason: uncompleted). Used by
+// DELETE /complete.
+func (h *HabitHandler) uncompleteOccurrence(c *gin.Context, habitID string, date time.Time) error {
+	removed, err := h.service.Uncomplete(c, habitID, date)
+	if err != nil {
+		return err
+	}
+	if removed {
+		emitHabitUncompleted(c, habitID, date)
+	}
+	return nil
+}
+
+// emitHabitUncompleted reports that a completion was undone. Call it only when
+// a habit_completions row was actually removed: queries net completed against
+// skipped by occurrence_id, so a skipped event with no completion behind it
+// (two requests racing to undo the same day, or an undo of a day that was
+// never completed) would push that occurrence below zero.
+func emitHabitUncompleted(c *gin.Context, habitID string, date time.Time) {
+	// Undo is emitted as skipped rather than left silent: without it the
+	// completion event stands forever and the rate drifts permanently above
+	// reality.
+	analytics.Emit(c.Request.Context(), analytics.EventWorkItemSkipped, analytics.Props(
+		"work_item_id", habitID,
+		"occurrence_id", analytics.OccurrenceID(habitID, date),
+		"item_type", analytics.ItemTypeHabit,
+		"scheduled_date", date.Format("2006-01-02"),
+		"reason", "uncompleted",
+	))
 }
 
 // UncompleteHabit removes a completion
@@ -428,26 +552,107 @@ func (h *HabitHandler) UncompleteHabit(c *gin.Context) {
 
 	log.Info(ctx, "UncompleteHabit: removing completion", habitID, "for date", date.Format("2006-01-02"))
 
-	err := h.service.Uncomplete(c, habitID, date)
-	if err != nil {
+	// A habit can't be incomplete with every step checked, so the service
+	// clears the day's step checks in the same transaction.
+	if err := h.uncompleteOccurrence(c, habitID, date); err != nil {
 		log.Error(ctx, "UncompleteHabit: failed to uncomplete habit", err)
 		utils.InternalErrorResponse(c, err)
 		return
 	}
 
-	// Undo is emitted as skipped rather than left silent: without it the
-	// completion event stands forever and the rate drifts permanently above
-	// reality. Queries net the two by occurrence_id.
-	analytics.Emit(ctx, analytics.EventWorkItemSkipped, analytics.Props(
-		"work_item_id", habitID,
-		"occurrence_id", analytics.OccurrenceID(habitID, date),
-		"item_type", analytics.ItemTypeHabit,
-		"scheduled_date", date.Format("2006-01-02"),
-		"reason", "uncompleted",
-	))
-
 	utils.MessageResponse(c, http.StatusOK, "Completion removed successfully")
 	log.Info(ctx, "UncompleteHabit: completion removed successfully", habitID)
+}
+
+// =============================================================================
+// STEP HANDLERS
+// =============================================================================
+
+// isHabitStepValidationError reports errors that mean the steps in a request
+// were invalid (400), as opposed to a server failure.
+func isHabitStepValidationError(err error) bool {
+	return errors.Is(err, types.ErrInvalidHabitStep) ||
+		errors.Is(err, types.ErrTooManyHabitSteps) ||
+		errors.Is(err, types.ErrInvalidHabitStepTitle) ||
+		errors.Is(err, types.ErrDuplicateHabitStep)
+}
+
+// stepCheckDate reads ?date=YYYY-MM-DD, defaulting to today in the user's
+// timezone (the same day GetTodaysHabits uses). Writes a 400 and returns
+// false on a malformed date.
+func (h *HabitHandler) stepCheckDate(c *gin.Context) (time.Time, bool) {
+	if dateStr := c.Query("date"); dateStr != "" {
+		date, err := time.Parse("2006-01-02", dateStr)
+		if err != nil {
+			utils.BadRequestResponse(c, "invalid date format, use YYYY-MM-DD")
+			return time.Time{}, false
+		}
+		return date, true
+	}
+	y, m, d := types.Now().In(h.service.Location(c)).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), true
+}
+
+// stepNotFound writes the 404 for an unknown or foreign habit/step and
+// reports whether err was one.
+func stepNotFound(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, types.ErrHabitNotFound):
+		utils.NotFoundResponse(c, "Habit")
+		return true
+	case errors.Is(err, types.ErrHabitStepNotFound):
+		utils.NotFoundResponse(c, "Habit step")
+		return true
+	}
+	return false
+}
+
+// CheckHabitStep checks one step of a habit for a date. Checking the last
+// unchecked step completes the habit; a partial check never does.
+// POST /api/v1/habits/:habitid/steps/:stepid/check?date=2024-01-15
+func (h *HabitHandler) CheckHabitStep(c *gin.Context) {
+	h.toggleHabitStep(c, true)
+}
+
+// UncheckHabitStep unchecks one step of a habit for a date. If the habit was
+// completed for that date, the completion is removed.
+// DELETE /api/v1/habits/:habitid/steps/:stepid/check?date=2024-01-15
+func (h *HabitHandler) UncheckHabitStep(c *gin.Context) {
+	h.toggleHabitStep(c, false)
+}
+
+// toggleHabitStep is the body of both step endpoints. The check and any change
+// to the day's completion happen together inside the service, under one lock;
+// this only reports what happened, emitting each analytics event when, and
+// only when, the completion row was really created or removed.
+func (h *HabitHandler) toggleHabitStep(c *gin.Context, checked bool) {
+	ctx := c.Request.Context()
+	habitID := c.Param("habitid")
+	stepID := c.Param("stepid")
+
+	date, ok := h.stepCheckDate(c)
+	if !ok {
+		return
+	}
+
+	result, err := h.service.ToggleStep(c, habitID, stepID, date, checked)
+	if err != nil {
+		if stepNotFound(c, err) {
+			return
+		}
+		log.Error(ctx, "toggleHabitStep: failed to set step check", err)
+		utils.InternalErrorResponse(c, err)
+		return
+	}
+
+	if result.CompletionCreated != nil {
+		emitHabitCompleted(c, habitID, date)
+	}
+	if result.CompletionRemoved {
+		emitHabitUncompleted(c, habitID, date)
+	}
+
+	utils.DataResponse(c, http.StatusOK, result.State)
 }
 
 // GetCompletions retrieves completion history for a habit

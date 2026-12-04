@@ -254,6 +254,10 @@ func setupHabitRoutes(rg *gin.RouterGroup, h *handlers.HabitHandler, nudge *hand
 		habits.DELETE("/:habitid/complete", utils.ValidateUUID("habitid"), h.UncompleteHabit)
 		habits.GET("/:habitid/completions", utils.ValidateUUID("habitid"), h.GetCompletions)
 
+		// Step checklist (per-occurrence check state)
+		habits.POST("/:habitid/steps/:stepid/check", utils.ValidateUUID("habitid"), utils.ValidateUUID("stepid"), h.CheckHabitStep)
+		habits.DELETE("/:habitid/steps/:stepid/check", utils.ValidateUUID("habitid"), utils.ValidateUUID("stepid"), h.UncheckHabitStep)
+
 		// Statistics
 		habits.GET("/:habitid/stats", utils.ValidateUUID("habitid"), h.GetHabitStats)
 

@@ -46,6 +46,13 @@ func TestGetAnchoring_GroupsByOwnerWithRoadmapsAndHabits(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"completion_id", "habit_id", "user_id"}).
 			AddRow(completionID, habitReadID, ownerBobID))
 
+	// The habit's checklist steps are loaded too, so an anchor sees the real
+	// list and not an empty one.
+	mock.ExpectQuery(`SELECT \* FROM "habit_steps" WHERE habit_id IN \(\$1\) ORDER BY habit_id, position ASC, created_at ASC`).
+		WithArgs(habitReadID).
+		WillReturnRows(sqlmock.NewRows([]string{"step_id", "habit_id", "title", "position"}).
+			AddRow("5e500000-0000-0000-0000-000000000001", habitReadID, "Open the book", 0))
+
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id IN \(\$1,\$2\)`).
 		WithArgs(ownerAliceID, ownerBobID).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "first_name"}).
@@ -107,6 +114,10 @@ func TestGetAnchoring_HabitsOnlyOwnerStillListed(t *testing.T) {
 
 	mock.ExpectQuery(`SELECT \* FROM "habit_completions" WHERE \(date >= \$1 AND date < \$2\) AND "habit_completions"\."habit_id" = \$3`).
 		WillReturnRows(sqlmock.NewRows([]string{"completion_id", "habit_id"}))
+
+	mock.ExpectQuery(`SELECT \* FROM "habit_steps" WHERE habit_id IN \(\$1\) ORDER BY habit_id, position ASC, created_at ASC`).
+		WithArgs(habitReadID).
+		WillReturnRows(sqlmock.NewRows([]string{"step_id", "habit_id", "title", "position"}))
 
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id IN \(\$1\)`).
 		WithArgs(ownerBobID).
