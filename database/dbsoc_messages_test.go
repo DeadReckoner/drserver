@@ -245,6 +245,12 @@ func TestGetThreadMessages_HappyPath_BatchedSendersThenMarkRead(t *testing.T) {
 	// survives; the missing sender is tolerated with a nil User.
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id IN \(\$1,\$2\)`).
 		WillReturnRows(dbsocUserRow(dbsocFriendID))
+	// One batched reactions query for every message. Neither message is a
+	// reply, so no reply-originals query runs.
+	mock.ExpectQuery(`SELECT \* FROM "message_reactions" WHERE message_id IN \(\$1,\$2\) ORDER BY created_at ASC`).
+		WithArgs("m1", "m2").
+		WillReturnRows(sqlmock.NewRows([]string{"message_id", "user_id", "reaction", "created_at", "updated_at"}).
+			AddRow("m1", dbsocMeID, "heart", created, created))
 	// Retrieval marks the OTHER users' messages read.
 	mock.ExpectBegin()
 	mock.ExpectExec(`UPDATE "messages" SET "read"=\$1,"updated_at"=\$2 WHERE thread_id = \$3 AND user_id != \$4 AND read = \$5`).
@@ -258,6 +264,11 @@ func TestGetThreadMessages_HappyPath_BatchedSendersThenMarkRead(t *testing.T) {
 	require.NotNil(t, messages[0].User)
 	assert.Equal(t, dbsocFriendID, messages[0].User.UserID)
 	assert.Nil(t, messages[1].User, "sender missing from the batch fetch yields a nil User, not an error")
+	require.Len(t, messages[0].Reactions, 1)
+	assert.Equal(t, "heart", messages[0].Reactions[0].Reaction)
+	require.NotNil(t, messages[1].Reactions, "no reactions must be [] not nil")
+	assert.Empty(t, messages[1].Reactions)
+	assert.Nil(t, messages[0].ReplyTo)
 }
 
 func TestMarkMessagesAsRead_ScopedToOthersUnread(t *testing.T) {
@@ -427,6 +438,14 @@ func TestGetMessageByID_NotFound(t *testing.T) {
 	assert.Equal(t, "message not found", err.Error())
 }
 
+// dbsocExpectNoReactions stubs the reactions lookup for dbsocMessageID with
+// no rows.
+func dbsocExpectNoReactions(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT \* FROM "message_reactions" WHERE message_id IN \(\$1\)`).
+		WithArgs(dbsocMessageID).
+		WillReturnRows(sqlmock.NewRows([]string{"message_id", "user_id", "reaction"}))
+}
+
 func dbsocExpectMessageByID(mock sqlmock.Sqlmock, senderID string) {
 	mock.ExpectQuery(`SELECT \* FROM "messages" WHERE message_id = \$1 AND deleted_at IS NULL`).
 		WithArgs(dbsocMessageID, 1).
@@ -448,6 +467,7 @@ func TestGetMessageByID_HappyPath_WithSenderProfile(t *testing.T) {
 	mock := withMockDB(t)
 	dbsocExpectMessageByID(mock, dbsocFriendID)
 	dbsocExpectVerifyParticipant(mock, dbsocMeID).WillReturnRows(dbsocParticipantRow(dbsocMeID))
+	dbsocExpectNoReactions(mock)
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id = \$1`).
 		WithArgs(dbsocFriendID, 1).
 		WillReturnRows(dbsocUserRow(dbsocFriendID))
@@ -463,6 +483,7 @@ func TestGetMessageByID_SenderProfileMissing_NilUser(t *testing.T) {
 	mock := withMockDB(t)
 	dbsocExpectMessageByID(mock, dbsocFriendID)
 	dbsocExpectVerifyParticipant(mock, dbsocMeID).WillReturnRows(dbsocParticipantRow(dbsocMeID))
+	dbsocExpectNoReactions(mock)
 	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id = \$1`).
 		WithArgs(dbsocFriendID, 1).
 		WillReturnError(gorm.ErrRecordNotFound)

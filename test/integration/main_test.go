@@ -124,6 +124,38 @@ create table if not exists public.tasks (
   completed    boolean not null default false,
   status       text not null default 'not_started'
 );
+
+-- threads/thread_participants/messages carry the columns the messaging code
+-- reads and writes. The production tables come from the initial pg_dump
+-- migration, which this harness does not replay.
+create table if not exists public.threads (
+  thread_id         uuid primary key default gen_random_uuid(),
+  name              text not null default '',
+  total_unread      integer not null default 0,
+  last_sent_message uuid,
+  created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now()
+);
+
+create table if not exists public.thread_participants (
+  thread_p_id uuid primary key default gen_random_uuid(),
+  thread_id   uuid references public.threads(thread_id) on delete cascade,
+  user_id     uuid references public.users(user_id) on delete cascade,
+  joined_at   timestamptz not null default now(),
+  left_at     timestamptz,
+  role        text not null default 'member'
+);
+
+create table if not exists public.messages (
+  message_id uuid primary key default gen_random_uuid(),
+  thread_id  uuid references public.threads(thread_id),
+  user_id    uuid references public.users(user_id),
+  content    text not null default '',
+  read       boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz
+);
 `
 
 // migrationFiles are applied, in order, after the bootstrap. These are the
@@ -140,6 +172,10 @@ var migrationFiles = []string{
 	"20260107000000_add_habits_system.sql",
 	"20260525000000_create_entitlements.sql",
 	"20261130000000_create_habit_steps.sql",
+	// Message reactions + replies (drserver#128), plus user_blocks for the
+	// block check that sending and reacting go through.
+	"20260615000000_create_reports_and_user_blocks.sql",
+	"20261204000000_add_message_reactions_and_replies.sql",
 }
 
 // afterMigrationSQL runs right after the named migration file. It stands in
