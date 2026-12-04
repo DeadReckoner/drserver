@@ -3934,6 +3934,50 @@ components:
           format: date-time
           nullable: true
           example: null
+        reply_to_message_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Message in the same thread this message replies to
+        reply_to:
+          nullable: true
+          description: The original message. Null if not a reply, or if the original was deleted.
+          allOf:
+            - $ref: '#/components/schemas/MessageReplyPreview'
+        reactions:
+          type: array
+          description: One entry per user who reacted. Always an array ([] when none).
+          items:
+            $ref: '#/components/schemas/MessageReaction'
+
+    MessageReplyPreview:
+      type: object
+      properties:
+        message_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        content:
+          type: string
+          description: Full original text (not truncated)
+        created_at:
+          type: string
+          format: date-time
+
+    MessageReaction:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        reaction:
+          type: string
+          enum: [thumbs_up, heart, laugh, exclamation, question]
+        updated_at:
+          type: string
+          format: date-time
 
     # Habits Management
     Habit:
