@@ -519,6 +519,14 @@ func (h *AgentHandler) AgentGenerateMilestone(c *gin.Context) {
 	}
 	log.Info(ctx, "Got milestone for task generation", milestone.MilestoneID)
 
+	// Generating tasks for a milestone of a STARTED AI roadmap is running it
+	// (drserver#130).
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(c.GetString("user_id"), milestone.RoadmapID, true)
+	}) {
+		return
+	}
+
 	var goalReq types.GoalRequest
 
 	if !utils.BindJSONOrAbort(c, &goalReq) {
@@ -584,6 +592,15 @@ func (h *AgentHandler) AgentGenerateNextMilestoneAsync(c *gin.Context) {
 	milestone := database.GetMilestone(c, milestoneID)
 	if milestone.MilestoneID == "" {
 		utils.NotFoundResponse(c, "Milestone")
+		return
+	}
+
+	// The next milestone of a STARTED AI roadmap needs Pro (drserver#130).
+	// Checked before CheckAIGeneration so a lapsed user sees the ai_roadmaps
+	// paywall, not the daily-generation one.
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, milestone.RoadmapID, true)
+	}) {
 		return
 	}
 
