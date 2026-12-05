@@ -16,7 +16,7 @@ const (
 	testUserID      = "11111111-1111-1111-1111-111111111111"
 	testOrigTxnID   = "1000000099999999"
 	testEventID     = "test-event-id"
-	testProductID   = "dr_pro_monthly"
+	testProductID   = "com.deadreckoner.pro.monthly"
 	testSubAppleSrc = "apple"
 )
 
@@ -131,7 +131,9 @@ func TestApply_InitialPurchase_Trial(t *testing.T) {
 	staleTime := time.Now().Add(-1 * time.Hour)
 	expectPreflightRead(mock, staleTime)
 	mock.ExpectBegin()
-	mock.ExpectExec(`UPDATE "entitlements" SET`).
+	// A new trial clears trial_reminder_sent_at so it gets its own
+	// "trial ends in 2 days" push (drserver#130).
+	mock.ExpectExec(`UPDATE "entitlements" SET .*"trial_reminder_sent_at"=`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 

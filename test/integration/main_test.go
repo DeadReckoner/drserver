@@ -94,7 +94,9 @@ create table if not exists public.roadmaps (
   archived   boolean not null default false,
   paused_at  timestamptz,
   completed  boolean not null default false,
-  start_date timestamptz
+  start_date timestamptz,
+  -- production uses the roadmap_type enum; text compares the same way
+  type       text not null default 'custom_made'
 );
 
 -- milestones/tasks carry only the columns the tests under this harness touch:
@@ -140,6 +142,9 @@ var migrationFiles = []string{
 	"20260107000000_add_habits_system.sql",
 	"20260525000000_create_entitlements.sql",
 	"20261130000000_create_habit_steps.sql",
+	// Pro trial gating (drserver#130): roadmaps.legacy_free and
+	// entitlements.trial_reminder_sent_at.
+	"20261205000000_pro_trial_gating.sql",
 }
 
 // afterMigrationSQL runs right after the named migration file. It stands in

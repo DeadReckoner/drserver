@@ -89,6 +89,9 @@ const (
 	EventSubscriptionExpired     = "subscription_expired"
 	EventSubscriptionReactivated = "subscription_reactivated"
 	EventRefundIssued            = "refund_issued"
+	// EventTrialReminderSent fires when the "trial ends in 2 days" push goes
+	// out (drserver#130), so trial conversion can be measured against it.
+	EventTrialReminderSent = "trial_reminder_sent"
 
 	// Telemetry heartbeat. Emitted on a fixed cadence so a gap in this one
 	// series distinguishes "nothing happened" from "the pipeline broke".
@@ -132,7 +135,7 @@ var knownEvents = func() map[string]struct{} {
 		EventSubscriptionActivated, EventSubscriptionRenewed,
 		EventSubscriptionPaymentFail, EventSubscriptionCanceled,
 		EventSubscriptionExpired, EventSubscriptionReactivated,
-		EventRefundIssued,
+		EventRefundIssued, EventTrialReminderSent,
 
 		EventTelemetryHeartbeat,
 	}

@@ -82,11 +82,11 @@ func TestGenerateUUIDs_WiresAllIDsAndForeignKeys(t *testing.T) {
 // --- CreateRoadmap ---
 
 // dbcoreRoadmapInsertArgCount: user_id, goal, description, days, completed,
-// start_date, type, anchor_id, current_skill_level, job_id,
+// start_date, type, anchor_id, current_skill_level, legacy_free, job_id,
 // generation_status, archived, paused_at, share_token, roadmap_id.
 func dbcoreExpectRoadmapInsert(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery(`INSERT INTO "roadmaps"`).
-		WithArgs(dbcoreUserID, "Learn Go", "", 0, false, nil, "custom_made", nil, "", nil,
+		WithArgs(dbcoreUserID, "Learn Go", "", 0, false, nil, "custom_made", nil, "", false, nil,
 			"completed", false, nil, nil, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"roadmap_id"}).AddRow(dbcoreRoadmapID))
 }
@@ -137,6 +137,25 @@ func TestCreateRoadmap_ExistingUser_NoUserInsert(t *testing.T) {
 	got, err := CreateRoadmap(dbcoreCtx(dbcoreUserID), dbcoreNewRoadmapFixture())
 	require.NoError(t, err)
 	assert.Equal(t, "Learn Go", got.Goal)
+}
+
+// legacy_free is server-owned (drserver#130): a client body claiming it is
+// ignored, so the insert always writes false (the 10th arg checked by
+// dbcoreExpectRoadmapInsert).
+func TestCreateRoadmap_IgnoresClientLegacyFree(t *testing.T) {
+	mock := withMockDB(t)
+	mock.ExpectQuery(`SELECT \* FROM "users" WHERE user_id = \$1`).
+		WithArgs(dbcoreUserID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(dbcoreUserID))
+	mock.ExpectBegin()
+	dbcoreExpectRoadmapInsert(mock)
+	mock.ExpectCommit()
+	dbcoreExpectRoadmapReloadEmpty(mock)
+
+	rm := dbcoreNewRoadmapFixture()
+	rm.LegacyFree = true
+	_, err := CreateRoadmap(dbcoreCtx(dbcoreUserID), rm)
+	require.NoError(t, err)
 }
 
 func TestCreateRoadmap_UnknownUser_CreatedFirst(t *testing.T) {
@@ -224,7 +243,7 @@ func TestCreateDraftRoadmap_OverwritesUserIDWithCtxUser(t *testing.T) {
 	mock.ExpectBegin()
 	// The draft claimed another user; the ctx user must win (1st arg).
 	mock.ExpectQuery(`INSERT INTO "roadmaps"`).
-		WithArgs(dbcoreUserID, "Learn Go", "", 0, false, nil, "custom_made", nil, "", nil,
+		WithArgs(dbcoreUserID, "Learn Go", "", 0, false, nil, "custom_made", nil, "", false, nil,
 			"completed", false, nil, nil, dbcoreRoadmapID).
 		WillReturnRows(sqlmock.NewRows([]string{"roadmap_id"}).AddRow(dbcoreRoadmapID))
 	mock.ExpectCommit()

@@ -155,7 +155,7 @@ func TestRCWebhook_HappyPath_InitialPurchase(t *testing.T) {
 			"type":               "INITIAL_PURCHASE",
 			"app_user_id":        userID,
 			"store":              "APP_STORE",
-			"product_id":         "dr_pro_monthly",
+			"product_id":         "com.deadreckoner.pro.monthly",
 			"period_type":        "TRIAL",
 			"event_timestamp_ms": time.Now().UnixMilli(),
 			"purchased_at_ms":    time.Now().UnixMilli(),

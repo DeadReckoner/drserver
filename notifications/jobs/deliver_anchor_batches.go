@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	"dr/server/database"
 	"dr/server/email"
 	"dr/server/log"
+	"dr/server/middleware"
 
 	"gorm.io/gorm"
 )
@@ -29,11 +31,26 @@ type anchoredSummaryRow struct {
 	CompletedIn7d int    `gorm:"column:completed_in_7d"`
 }
 
+// anchorOwnerFilter returns the extra WHERE clause (and args) that drops
+// roadmaps whose Anchor features are off because the owner's Pro lapsed and
+// the roadmap isn't legacy_free (drserver#130). The anchor_id is kept, so
+// the summaries come back when the owner resubscribes. A no-op while
+// PRO_GATING_ENABLED is off.
+func anchorOwnerFilter() (string, []any) {
+	if !middleware.IsGatingEnabled() {
+		return "", nil
+	}
+	expr, args := database.AnchorOwnerActiveSQL("r")
+	return " AND " + expr, args
+}
+
 // findAnchorBatchCandidates returns users who are at 9am local AND are the
-// accepted anchor of at least one non-archived/non-paused roadmap AND
-// haven't received an anchor summary in the last 23 hours.
+// accepted anchor of at least one non-archived/non-paused roadmap (whose
+// owner still has Anchor features) AND haven't received an anchor summary in
+// the last 23 hours.
 func findAnchorBatchCandidates(db *gorm.DB) ([]anchorCandidate, error) {
-	const q = `
+	ownerFilter, args := anchorOwnerFilter()
+	q := `
 		WITH user_local AS (
 		  SELECT
 		    u.user_id,
@@ -50,7 +67,7 @@ func findAnchorBatchCandidates(db *gorm.DB) ([]anchorCandidate, error) {
 		    SELECT 1 FROM roadmaps r
 		    WHERE r.anchor_id = user_local.user_id
 		      AND r.archived = false
-		      AND r.paused_at IS NULL
+		      AND r.paused_at IS NULL` + ownerFilter + `
 		  )
 		  AND NOT EXISTS (
 		    SELECT 1 FROM email_log el
@@ -61,7 +78,7 @@ func findAnchorBatchCandidates(db *gorm.DB) ([]anchorCandidate, error) {
 		  )
 	`
 	var out []anchorCandidate
-	if err := db.Raw(q).Scan(&out).Error; err != nil {
+	if err := db.Raw(q, args...).Scan(&out).Error; err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -75,7 +92,8 @@ func findAnchoredSummariesFor(db *gorm.DB, anchorUserIDs []string) ([]anchoredSu
 	if len(anchorUserIDs) == 0 {
 		return nil, nil
 	}
-	const q = `
+	ownerFilter, filterArgs := anchorOwnerFilter()
+	q := `
 		WITH owner_today AS (
 		  SELECT u.user_id,
 		         (now() AT TIME ZONE COALESCE(NULLIF(u.timezone, ''), 'UTC'))::date AS today
@@ -106,11 +124,12 @@ func findAnchoredSummariesFor(db *gorm.DB, anchorUserIDs []string) ([]anchoredSu
 		LEFT JOIN tasks t   ON t.roadmap_id = r.roadmap_id
 		WHERE r.anchor_id IN (?)
 		  AND r.archived = false
-		  AND r.paused_at IS NULL
+		  AND r.paused_at IS NULL` + ownerFilter + `
 		GROUP BY r.anchor_id, u.user_id, u.first_name, u.last_name, u.email
 	`
 	var out []anchoredSummaryRow
-	if err := db.Raw(q, anchorUserIDs).Scan(&out).Error; err != nil {
+	args := append([]any{anchorUserIDs}, filterArgs...)
+	if err := db.Raw(q, args...).Scan(&out).Error; err != nil {
 		return nil, err
 	}
 	return out, nil

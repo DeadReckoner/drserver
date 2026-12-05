@@ -166,3 +166,41 @@ func TestFindAnchoredSummariesFor_NoAnchorsSkipsQuery(t *testing.T) {
 		t.Errorf("got %+v, want nil", rows)
 	}
 }
+
+// =============================================================================
+// Lapsed-owner filter (drserver#130)
+// =============================================================================
+
+// With gating on, both anchor-batch queries drop roadmaps whose owner is not
+// paid and that aren't legacy_free.
+func TestAnchorBatchQueries_GatingOn_FilterLapsedOwners(t *testing.T) {
+	t.Setenv("PRO_GATING_ENABLED", "true")
+	t.Setenv("PRO_WHITELIST_DOMAINS", "") // default: deadreckoner.io
+	db, mock := testutil.NewSqlmockDBRegex(t)
+
+	mock.ExpectQuery(`r\.paused_at IS NULL AND \(r\.legacy_free OR EXISTS \(SELECT 1 FROM entitlements ent WHERE ent\.user_id = r\.user_id AND ent\.plan = 'paid'\)`).
+		WillReturnRows(mock.NewRows([]string{"user_id", "first_name"}))
+	_, err := findAnchorBatchCandidates(db)
+	if err != nil {
+		t.Fatalf("findAnchorBatchCandidates: %v", err)
+	}
+
+	mock.ExpectQuery(`r\.anchor_id IN \(\$1\).*r\.legacy_free OR EXISTS`).
+		WithArgs("anchor-1", "deadreckoner.io").
+		WillReturnRows(mock.NewRows([]string{"anchor_user_id"}))
+	if _, err := findAnchoredSummariesFor(db, []string{"anchor-1"}); err != nil {
+		t.Fatalf("findAnchoredSummariesFor: %v", err)
+	}
+}
+
+// With gating off the queries are unchanged.
+func TestAnchorBatchQueries_GatingOff_NoFilter(t *testing.T) {
+	t.Setenv("PRO_GATING_ENABLED", "false")
+	db, mock := testutil.NewSqlmockDBRegex(t)
+
+	mock.ExpectQuery(`r\.paused_at IS NULL\s+\)`).
+		WillReturnRows(mock.NewRows([]string{"user_id", "first_name"}))
+	if _, err := findAnchorBatchCandidates(db); err != nil {
+		t.Fatalf("findAnchorBatchCandidates: %v", err)
+	}
+}

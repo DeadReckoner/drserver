@@ -43,12 +43,12 @@ func infraCadenceCron(t *testing.T) *cron.Cron {
 }
 
 // TestSetupScheduler_CadenceMultiset guards against fat-fingering a cron spec
-// (e.g. "*/5" -> "5") without touching the count test: the 10 schedules must
-// partition into exactly 5 every-minute, 4 every-5-minute, and 1 hourly job.
+// (e.g. "*/5" -> "5") without touching the count test: the 11 schedules must
+// partition into exactly 5 every-minute, 4 every-5-minute, and 2 hourly jobs.
 func TestSetupScheduler_CadenceMultiset(t *testing.T) {
 	c := infraCadenceCron(t)
 	entries := c.Entries()
-	require.Len(t, entries, 10)
+	require.Len(t, entries, 11)
 
 	counts := make(map[time.Duration]int)
 	for _, e := range entries {
@@ -61,7 +61,7 @@ func TestSetupScheduler_CadenceMultiset(t *testing.T) {
 		// telemetry heartbeat
 		time.Minute:     5,
 		5 * time.Minute: 4, // falling behind, at-risk milestones, next milestone, stale-job reaper
-		time.Hour:       1, // delivery-log cleanup
+		time.Hour:       2, // delivery-log cleanup, trial-ending reminder
 	}
 	assert.Equal(t, want, counts)
 }

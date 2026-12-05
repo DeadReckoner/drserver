@@ -159,6 +159,10 @@ func applyInitialPurchase(tx *gorm.DB, userID, source string, evt Event) (string
 		"provider_customer_id":     nullableString(evt.AppUserID),
 		"provider_subscription_id": nullableString(evt.OriginalTransactionID),
 	}
+	// A new trial gets its own "trial ends in 2 days" reminder (drserver#130).
+	if evt.PeriodType == PeriodTypeTrial {
+		updates["trial_reminder_sent_at"] = nil
+	}
 	return applyUpdates(tx, userID, updates)
 }
 
