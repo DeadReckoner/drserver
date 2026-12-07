@@ -7,9 +7,13 @@ package database
 // body's logic) is tested directly.
 
 import (
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"dr/server/types"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
@@ -269,6 +273,67 @@ func TestGetThreadMessages_HappyPath_BatchedSendersThenMarkRead(t *testing.T) {
 	require.NotNil(t, messages[1].Reactions, "no reactions must be [] not nil")
 	assert.Empty(t, messages[1].Reactions)
 	assert.Nil(t, messages[0].ReplyTo)
+}
+
+// A thread is loaded unpaginated, so the reactions and reply-original lookups
+// must be split into batches: one IN over every message id would exceed
+// Postgres's 65,535 bind-parameter limit on a very long thread and fail the
+// whole request.
+func TestLoadMessageExtras_LongThread_LookupsAreChunked(t *testing.T) {
+	mock := withMockDB(t)
+	created := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+
+	total := 2*messageExtrasChunkSize + 1
+	messages := make([]types.Messages, 0, total)
+	for i := range total {
+		original := fmt.Sprintf("o%d", i)
+		messages = append(messages, types.Messages{
+			MessageID:        fmt.Sprintf("m%d", i),
+			ThreadID:         dbsocThreadID,
+			UserID:           dbsocFriendID,
+			ReplyToMessageID: &original,
+		})
+	}
+
+	// Reactions: message ids keep their order, so each batch's args are exact.
+	reactionCols := []string{"message_id", "user_id", "reaction", "created_at", "updated_at"}
+	for start := 0; start < total; start += messageExtrasChunkSize {
+		end := min(start+messageExtrasChunkSize, total)
+		args := make([]driver.Value, 0, end-start)
+		for i := start; i < end; i++ {
+			args = append(args, fmt.Sprintf("m%d", i))
+		}
+		rows := sqlmock.NewRows(reactionCols)
+		if start == 0 {
+			rows.AddRow("m0", dbsocMeID, "heart", created, created)
+		}
+		if end == total {
+			rows.AddRow(fmt.Sprintf("m%d", total-1), dbsocMeID, "laugh", created, created)
+		}
+		mock.ExpectQuery(`SELECT \* FROM "message_reactions" WHERE message_id IN \(.+\) ORDER BY created_at ASC`).
+			WithArgs(args...).
+			WillReturnRows(rows)
+	}
+	// Reply originals: the id set is built from a map, so only the number of
+	// batches is pinned (an extra or missing query fails the test).
+	for batch := 0; batch*messageExtrasChunkSize < total; batch++ {
+		rows := dbsocMessageRows()
+		if batch == 0 {
+			rows.AddRow("o0", dbsocThreadID, dbsocMeID, "first", true, created)
+		}
+		mock.ExpectQuery(`SELECT \* FROM "messages" WHERE message_id IN \(.+\) AND deleted_at IS NULL`).
+			WillReturnRows(rows)
+	}
+
+	reactions, replies, err := loadMessageExtras(messages)
+	require.NoError(t, err)
+	require.Len(t, reactions["m0"], 1)
+	assert.Equal(t, "heart", reactions["m0"][0].Reaction)
+	last := fmt.Sprintf("m%d", total-1)
+	require.Len(t, reactions[last], 1, "reactions from the final, partial batch are kept")
+	assert.Equal(t, "laugh", reactions[last][0].Reaction)
+	require.NotNil(t, replies["o0"])
+	assert.Equal(t, "first", replies["o0"].Content)
 }
 
 func TestMarkMessagesAsRead_ScopedToOthersUnread(t *testing.T) {

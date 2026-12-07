@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"dr/server/types"
@@ -416,9 +417,16 @@ func toReplyPreview(m types.Messages) *types.MessageReplyPreview {
 	}
 }
 
-// loadMessageExtras fetches the reactions for all the given messages in one
-// query and the non-deleted reply originals in one query. Reactions are keyed
-// by message_id; replies by the original's message_id.
+// messageExtrasChunkSize caps how many ids go into one "message_id IN (...)"
+// lookup. Postgres allows at most 65,535 bind parameters per statement, and
+// threads are loaded unpaginated, so a single IN over every message would fail
+// the whole request on a very long thread.
+const messageExtrasChunkSize = 1000
+
+// loadMessageExtras fetches the reactions for all the given messages and the
+// non-deleted reply originals, each in batches of messageExtrasChunkSize ids
+// (one query each for any normally sized thread). Reactions are keyed by
+// message_id; replies by the original's message_id.
 func loadMessageExtras(messages []types.Messages) (map[string][]types.MessageReactionResponse, map[string]*types.MessageReplyPreview, error) {
 	reactions := make(map[string][]types.MessageReactionResponse)
 	replies := make(map[string]*types.MessageReplyPreview)
@@ -435,18 +443,22 @@ func loadMessageExtras(messages []types.Messages) (map[string][]types.MessageRea
 		}
 	}
 
-	var rows []types.MessageReaction
-	if err := db.Where("message_id IN ?", messageIDs).
-		Order("created_at ASC").
-		Find(&rows).Error; err != nil {
-		return nil, nil, err
-	}
-	for _, r := range rows {
-		reactions[r.MessageID] = append(reactions[r.MessageID], types.MessageReactionResponse{
-			UserID:    r.UserID,
-			Reaction:  r.Reaction,
-			UpdatedAt: r.UpdatedAt,
-		})
+	// A message's reactions all come back in the chunk that holds its id, so
+	// the per-message created_at order survives the batching.
+	for chunk := range slices.Chunk(messageIDs, messageExtrasChunkSize) {
+		var rows []types.MessageReaction
+		if err := db.Where("message_id IN ?", chunk).
+			Order("created_at ASC").
+			Find(&rows).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, r := range rows {
+			reactions[r.MessageID] = append(reactions[r.MessageID], types.MessageReactionResponse{
+				UserID:    r.UserID,
+				Reaction:  r.Reaction,
+				UpdatedAt: r.UpdatedAt,
+			})
+		}
 	}
 
 	if len(replyIDSet) > 0 {
@@ -454,13 +466,15 @@ func loadMessageExtras(messages []types.Messages) (map[string][]types.MessageRea
 		for id := range replyIDSet {
 			replyIDs = append(replyIDs, id)
 		}
-		var originals []types.Messages
-		if err := db.Where("message_id IN ? AND deleted_at IS NULL", replyIDs).
-			Find(&originals).Error; err != nil {
-			return nil, nil, err
-		}
-		for _, o := range originals {
-			replies[o.MessageID] = toReplyPreview(o)
+		for chunk := range slices.Chunk(replyIDs, messageExtrasChunkSize) {
+			var originals []types.Messages
+			if err := db.Where("message_id IN ? AND deleted_at IS NULL", chunk).
+				Find(&originals).Error; err != nil {
+				return nil, nil, err
+			}
+			for _, o := range originals {
+				replies[o.MessageID] = toReplyPreview(o)
+			}
 		}
 	}
 
