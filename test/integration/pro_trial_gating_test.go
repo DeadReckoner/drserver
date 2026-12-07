@@ -140,6 +140,99 @@ func TestProGating_TaskGateJoin(t *testing.T) {
 	}
 }
 
+// The generic roadmap update can't be used to start or complete an AI roadmap
+// for free: the gate reads start_date/completed from the real row and only
+// fires when the patch would change them.
+func TestProGating_UpdateGate(t *testing.T) {
+	user := gatingUser(t, "update-gate@example.com")
+	unstartedAI := gatingRoadmap(t, user, "ai_generated", false, nil, false)
+	startedAI := gatingRoadmap(t, user, "ai_generated", true, nil, false)
+	custom := gatingRoadmap(t, user, "custom_made", false, nil, false)
+	legacyAI := gatingRoadmap(t, user, "ai_generated", true, nil, false)
+	mustExec(t, `UPDATE roadmaps SET legacy_free = true WHERE roadmap_id = ?`, legacyAI)
+
+	var storedStart time.Time
+	if err := testDB.Raw(`SELECT start_date FROM roadmaps WHERE roadmap_id = ?`, startedAI).Scan(&storedStart).Error; err != nil {
+		t.Fatalf("read start_date: %v", err)
+	}
+	now := time.Now().UTC()
+
+	blocked := func(name, roadmapID string, patch types.Roadmap, want bool) {
+		t.Helper()
+		res, err := database.CheckRunAIRoadmapForUpdate(user, roadmapID, patch)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := res != nil; got != want {
+			t.Errorf("%s: blocked = %v, want %v (%+v)", name, got, want, res)
+		}
+		if res != nil && res.Feature != string(types.FeatureAIRoadmaps) {
+			t.Errorf("%s: feature = %q, want ai_roadmaps", name, res.Feature)
+		}
+	}
+
+	blocked("start an unstarted AI roadmap", unstartedAI, types.Roadmap{StartDate: &now}, true)
+	blocked("complete a started AI roadmap", startedAI, types.Roadmap{Completed: true}, true)
+	blocked("plain edit", startedAI, types.Roadmap{Goal: "New goal"}, false)
+	blocked("echo the stored start_date", startedAI, types.Roadmap{Goal: "New goal", StartDate: &storedStart}, false)
+	blocked("legacy AI roadmap", legacyAI, types.Roadmap{Completed: true}, false)
+	blocked("self-built roadmap", custom, types.Roadmap{StartDate: &now}, false)
+
+	// Once the owner is on Pro (a trial counts), the same patch is allowed.
+	mustExec(t, `UPDATE entitlements SET plan = 'paid', status = 'trialing' WHERE user_id = ?`, user)
+	blocked("trialing owner", unstartedAI, types.Roadmap{StartDate: &now}, false)
+}
+
+// Milestone edits follow the milestone-create rule: gated on a started AI
+// roadmap, free on an unstarted preview.
+func TestProGating_MilestoneGateJoin(t *testing.T) {
+	user := gatingUser(t, "milestone-gate@example.com")
+	started := gatingRoadmap(t, user, "ai_generated", true, nil, false)
+	preview := gatingRoadmap(t, user, "ai_generated", false, nil, false)
+	startedMilestone, previewMilestone := uuid.NewString(), uuid.NewString()
+	mustExec(t, `INSERT INTO milestones (milestone_id, roadmap_id, user_id) VALUES (?, ?, ?)`, startedMilestone, started, user)
+	mustExec(t, `INSERT INTO milestones (milestone_id, roadmap_id, user_id) VALUES (?, ?, ?)`, previewMilestone, preview, user)
+
+	if res, err := database.CheckRunAIRoadmapForMilestone(user, startedMilestone, true); err != nil || res == nil {
+		t.Fatalf("started roadmap milestone: got %+v, %v; want ai_roadmaps block", res, err)
+	}
+	if res, err := database.CheckRunAIRoadmapForMilestone(user, previewMilestone, true); err != nil || res != nil {
+		t.Fatalf("preview milestone edit: got %+v, %v; want allowed", res, err)
+	}
+	// Marking a preview milestone reached uses onlyIfStarted=false.
+	if res, err := database.CheckRunAIRoadmapForMilestone(user, previewMilestone, false); err != nil || res == nil {
+		t.Fatalf("preview milestone reached: got %+v, %v; want ai_roadmaps block", res, err)
+	}
+}
+
+// Copying a shared roadmap obeys the same cap as creating one: a self-built
+// copy is blocked at the free limit, an AI copy is not (it is gated at start).
+func TestProGating_CopySharedRoadmapCap(t *testing.T) {
+	owner := gatingUser(t, "share-owner@example.com")
+	sharedCustom := gatingRoadmap(t, owner, "custom_made", false, nil, false)
+	sharedAI := gatingRoadmap(t, owner, "ai_generated", false, nil, false)
+	customToken, aiToken := "tok-"+uuid.NewString(), "tok-"+uuid.NewString()
+	mustExec(t, `UPDATE roadmaps SET share_token = ? WHERE roadmap_id = ?`, customToken, sharedCustom)
+	mustExec(t, `UPDATE roadmaps SET share_token = ? WHERE roadmap_id = ?`, aiToken, sharedAI)
+
+	copier := gatingUser(t, "share-copier@example.com")
+	if res, err := database.CheckCopySharedRoadmap(copier, customToken); err != nil || res != nil {
+		t.Fatalf("under the cap: got %+v, %v; want allowed", res, err)
+	}
+
+	gatingRoadmap(t, copier, "custom_made", false, nil, false) // now at 1/1
+	res, err := database.CheckCopySharedRoadmap(copier, customToken)
+	if err != nil || res == nil || res.Feature != "active_roadmaps" || res.Current != 1 {
+		t.Fatalf("self-built copy at the cap: got %+v, %v; want active_roadmaps block at 1", res, err)
+	}
+	if res, err := database.CheckCopySharedRoadmap(copier, aiToken); err != nil || res != nil {
+		t.Fatalf("AI copy at the cap: got %+v, %v; want allowed", res, err)
+	}
+	if res, err := database.CheckCopySharedRoadmap(copier, "no-such-token"); err != nil || res != nil {
+		t.Fatalf("unknown token: got %+v, %v; want allowed through to the 404", res, err)
+	}
+}
+
 // AnchorOwnerActiveSQL against real Postgres: legacy roadmaps, paid owners
 // and whitelisted-domain owners keep Anchor features; lapsed owners don't.
 func TestProGating_AnchorOwnerActiveSQL(t *testing.T) {

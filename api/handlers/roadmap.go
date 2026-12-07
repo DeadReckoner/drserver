@@ -65,6 +65,13 @@ func (h *RoadmapHandler) CreateRoadmap(c *gin.Context) {
 		}) {
 			return
 		}
+	} else if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		// The body is stored as sent, so an AI roadmap saved with a
+		// start_date (or already completed) would be running without ever
+		// going through PUT /start.
+		return database.CheckCreateStartedAIRoadmap(userID, newRoadmap)
+	}) {
+		return
 	}
 
 	// Set type to "custom_made" for manually created roadmaps
@@ -182,6 +189,16 @@ func (h *RoadmapHandler) UpdateRoadmap(c *gin.Context) {
 		return
 	}
 
+	// This endpoint writes start_date and completed from the body, so it can
+	// start or finish a roadmap just like PUT /start. Gate that for AI
+	// roadmaps (drserver#130); plain edits are never blocked.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForUpdate(userID, roadmapID, updatedRoadmap)
+	}) {
+		return
+	}
+
 	log.Info(ctx, "Updating roadmap", roadmapID)
 
 	roadmap := h.service.Update(c, roadmapID, updatedRoadmap)
@@ -235,6 +252,18 @@ func (h *RoadmapHandler) UpdateMilestone(c *gin.Context) {
 		return
 	}
 
+	// Editing a milestone of a STARTED AI roadmap is running it, same as
+	// adding one (CreateMilestone); editing an unstarted preview stays free.
+	// Marking a milestone reached is progress, so that is gated even before
+	// the roadmap is started (drserver#130).
+	userID := c.GetString("user_id")
+	onlyIfStarted := !updatedMilestone.Reached
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForMilestone(userID, milestoneID, onlyIfStarted)
+	}) {
+		return
+	}
+
 	milestone := database.UpdateMilestone(c, milestoneID, updatedMilestone)
 	if milestone.MilestoneID == "" {
 		utils.NotFoundResponse(c, "Milestone")
@@ -278,6 +307,15 @@ func (h *RoadmapHandler) CreateMilestone(c *gin.Context) {
 func (h *RoadmapHandler) DeleteMilestone(c *gin.Context) {
 	ctx := c.Request.Context()
 	milestoneID := c.Param("milestoneid")
+
+	// Same rule as CreateMilestone: reshaping a STARTED AI roadmap needs Pro,
+	// trimming an unstarted preview is free (drserver#130).
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForMilestone(userID, milestoneID, true)
+	}) {
+		return
+	}
 
 	err := database.DeleteMilestone(c, milestoneID)
 	if err != nil {
@@ -837,6 +875,15 @@ func (h *RoadmapHandler) ShiftDates(c *gin.Context) {
 		return
 	}
 
+	// Rescheduling a running AI roadmap is running it, like resume
+	// (drserver#130). Unstarted roadmaps fall through to the 400 below.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, true)
+	}) {
+		return
+	}
+
 	roadmap, err := h.service.ShiftDates(c, roadmapID, req.Days)
 	if err != nil {
 		errMsg := err.Error()
@@ -869,6 +916,15 @@ func (h *RoadmapHandler) RealignDates(c *gin.Context) {
 	var req types.RealignDatesRequest
 	// Body is optional (offset_days defaults to 0)
 	_ = c.ShouldBindJSON(&req)
+
+	// Rescheduling a running AI roadmap is running it, like resume
+	// (drserver#130). Unstarted roadmaps fall through to the 400 below.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, true)
+	}) {
+		return
+	}
 
 	roadmap, daysShifted, err := database.RealignRoadmapDates(c, roadmapID, req.OffsetDays)
 	if err != nil {
@@ -1079,6 +1135,16 @@ func (h *RoadmapHandler) GetSharedRoadmap(c *gin.Context) {
 func (h *RoadmapHandler) CopySharedRoadmap(c *gin.Context) {
 	ctx := c.Request.Context()
 	token := c.Param("token")
+
+	// A copy is a new roadmap in the caller's account, so it obeys the same
+	// cap as POST /roadmaps: self-built copies count toward the free limit,
+	// AI copies are gated when started (drserver#130).
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckCopySharedRoadmap(userID, token)
+	}) {
+		return
+	}
 
 	roadmap, err := database.CopyRoadmapForUser(c, token)
 	if err != nil {

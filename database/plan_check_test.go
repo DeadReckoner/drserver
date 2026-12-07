@@ -358,6 +358,177 @@ func TestCheckRunAIRoadmapForMilestone_NotFoundAllowed(t *testing.T) {
 	assert.Nil(t, res)
 }
 
+// --- CheckRunAIRoadmapForUpdate (PATCH /roadmaps/:id side door) ----------------
+
+const updateGateQuery = `SELECT roadmaps\.roadmap_id, roadmaps\.user_id, roadmaps\.type, roadmaps\.legacy_free, roadmaps\.start_date, roadmaps\.completed FROM "roadmaps" WHERE roadmaps\.roadmap_id = \$1 AND roadmaps\.user_id = \$2`
+
+func expectUpdateGateRoadmap(mock sqlmock.Sqlmock, roadmapType string, legacyFree bool, startDate *time.Time, completed bool) {
+	mock.ExpectQuery(updateGateQuery).
+		WithArgs("rm-1", testUserID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"roadmap_id", "user_id", "type", "legacy_free", "start_date", "completed"}).
+			AddRow("rm-1", testUserID, roadmapType, legacyFree, startDate, completed))
+}
+
+func expectFreeEntitlement(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT \* FROM "entitlements" WHERE user_id = \$1`).
+		WithArgs(testUserID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "plan", "status"}).
+			AddRow(testUserID, types.PlanFree, nil))
+	expectWhitelistEmailLookup(mock)
+}
+
+func TestCheckRunAIRoadmapForUpdate(t *testing.T) {
+	ai := string(types.RoadmapTypeAIGenerated)
+	custom := string(types.RoadmapTypeCustomMade)
+	started := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	other := started.AddDate(0, 0, 3)
+
+	cases := []struct {
+		name  string
+		patch types.Roadmap
+		// stored roadmap; lookup is false when the patch can't start or
+		// complete anything, so no query at all is expected.
+		lookup     bool
+		storedType string
+		legacy     bool
+		storedDate *time.Time
+		storedDone bool
+		entLookup  bool
+		blocked    bool
+	}{
+		{name: "plain edit: no queries", patch: types.Roadmap{Goal: "New goal", Days: 30}},
+		{name: "start_date on unstarted AI roadmap", patch: types.Roadmap{StartDate: &started},
+			lookup: true, storedType: ai, entLookup: true, blocked: true},
+		{name: "completed on AI roadmap", patch: types.Roadmap{Completed: true},
+			lookup: true, storedType: ai, storedDate: &started, entLookup: true, blocked: true},
+		{name: "start_date moved on started AI roadmap", patch: types.Roadmap{StartDate: &other},
+			lookup: true, storedType: ai, storedDate: &started, entLookup: true, blocked: true},
+		{name: "echoes the stored start_date and completed: nothing changes",
+			patch:  types.Roadmap{Goal: "New goal", StartDate: &started, Completed: true},
+			lookup: true, storedType: ai, storedDate: &started, storedDone: true},
+		{name: "legacy AI roadmap", patch: types.Roadmap{Completed: true},
+			lookup: true, storedType: ai, legacy: true, storedDate: &started},
+		{name: "self-built roadmap", patch: types.Roadmap{StartDate: &started},
+			lookup: true, storedType: custom},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := withMockDB(t)
+			if tc.lookup {
+				expectUpdateGateRoadmap(mock, tc.storedType, tc.legacy, tc.storedDate, tc.storedDone)
+			}
+			if tc.entLookup {
+				expectFreeEntitlement(mock)
+			}
+
+			res, err := CheckRunAIRoadmapForUpdate(testUserID, "rm-1", tc.patch)
+			require.NoError(t, err)
+			if !tc.blocked {
+				assert.Nil(t, res)
+				return
+			}
+			require.NotNil(t, res)
+			assert.Equal(t, "ai_roadmaps", res.Feature)
+		})
+	}
+}
+
+// A roadmap the caller doesn't own is let through; the update itself 404s.
+func TestCheckRunAIRoadmapForUpdate_NotFoundAllowed(t *testing.T) {
+	mock := withMockDB(t)
+	mock.ExpectQuery(updateGateQuery).
+		WithArgs("rm-1", testUserID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"roadmap_id"}))
+
+	res, err := CheckRunAIRoadmapForUpdate(testUserID, "rm-1", types.Roadmap{Completed: true})
+	require.NoError(t, err)
+	assert.Nil(t, res)
+}
+
+// --- CheckCreateStartedAIRoadmap (POST /roadmaps side door) --------------------
+
+func TestCheckCreateStartedAIRoadmap(t *testing.T) {
+	ai := string(types.RoadmapTypeAIGenerated)
+	started := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("unstarted AI roadmap is free to save: no queries", func(t *testing.T) {
+		withMockDB(t)
+		res, err := CheckCreateStartedAIRoadmap(testUserID, types.Roadmap{Type: ai})
+		require.NoError(t, err)
+		assert.Nil(t, res)
+	})
+	t.Run("already started: blocked for a free user", func(t *testing.T) {
+		mock := withMockDB(t)
+		expectFreeEntitlement(mock)
+		res, err := CheckCreateStartedAIRoadmap(testUserID, types.Roadmap{Type: ai, StartDate: &started})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "ai_roadmaps", res.Feature)
+	})
+	t.Run("legacy_free in the body is ignored", func(t *testing.T) {
+		mock := withMockDB(t)
+		expectFreeEntitlement(mock)
+		res, err := CheckCreateStartedAIRoadmap(testUserID,
+			types.Roadmap{Type: ai, Completed: true, LegacyFree: true})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "ai_roadmaps", res.Feature)
+	})
+}
+
+// --- CheckCopySharedRoadmap ----------------------------------------------------
+
+func expectSharedRoadmapType(mock sqlmock.Sqlmock, rows *sqlmock.Rows) {
+	mock.ExpectQuery(`SELECT roadmap_id, type FROM "roadmaps" WHERE share_token = \$1`).
+		WithArgs("tok-1", 1).
+		WillReturnRows(rows)
+}
+
+// Copying a self-built roadmap is creating one: it obeys the free cap.
+func TestCheckCopySharedRoadmap_SelfBuilt_AtCap_Blocked(t *testing.T) {
+	mock := withMockDB(t)
+	expectSharedRoadmapType(mock, sqlmock.NewRows([]string{"roadmap_id", "type"}).AddRow("rm-1", "custom_made"))
+	expectGetUserPlanContext(t, mock, types.PlanFree, 0, 1, 0)
+
+	res, err := CheckCopySharedRoadmap(testUserID, "tok-1")
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.Equal(t, "active_roadmaps", res.Feature)
+	assert.Equal(t, 1, res.Limit)
+	assert.Equal(t, 1, res.Current)
+}
+
+func TestCheckCopySharedRoadmap_SelfBuilt_UnderCap_Allowed(t *testing.T) {
+	mock := withMockDB(t)
+	expectSharedRoadmapType(mock, sqlmock.NewRows([]string{"roadmap_id", "type"}).AddRow("rm-1", "custom_made"))
+	expectGetUserPlanContext(t, mock, types.PlanFree, 0, 0, 0)
+
+	res, err := CheckCopySharedRoadmap(testUserID, "tok-1")
+	require.NoError(t, err)
+	assert.Nil(t, res)
+}
+
+// AI copies don't count toward the self-built cap (no plan queries): they are
+// gated when started, like any other AI roadmap.
+func TestCheckCopySharedRoadmap_AIRoadmap_SkipsCap(t *testing.T) {
+	mock := withMockDB(t)
+	expectSharedRoadmapType(mock, sqlmock.NewRows([]string{"roadmap_id", "type"}).AddRow("rm-1", "ai_generated"))
+
+	res, err := CheckCopySharedRoadmap(testUserID, "tok-1")
+	require.NoError(t, err)
+	assert.Nil(t, res)
+}
+
+// An unknown token is let through so the handler answers 404, not 402.
+func TestCheckCopySharedRoadmap_UnknownToken_Allowed(t *testing.T) {
+	mock := withMockDB(t)
+	expectSharedRoadmapType(mock, sqlmock.NewRows([]string{"roadmap_id", "type"}))
+
+	res, err := CheckCopySharedRoadmap(testUserID, "tok-1")
+	require.NoError(t, err)
+	assert.Nil(t, res)
+}
+
 // --- RoadmapOwnerHasAnchorAccess ----------------------------------------------
 
 func TestRoadmapOwnerHasAnchorAccess(t *testing.T) {

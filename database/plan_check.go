@@ -241,6 +241,77 @@ func CheckRunAIRoadmapForTask(userID, taskID string) (*types.PlanLimitError, err
 	return checkRunAIRoadmapRow(userID, q, false)
 }
 
+// CheckRunAIRoadmapForUpdate guards the generic roadmap update
+// (PATCH /roadmaps/:id), which writes start_date and completed straight from
+// the request body. Starting, re-dating or completing an AI roadmap that way
+// is running it, so it goes through CheckRunAIRoadmap exactly like
+// PUT /start. Edits that leave both fields alone (goal, description, days)
+// are never gated, whatever the plan.
+//
+// The comparison mirrors UpdateRoadmap: start_date is only written when the
+// patch carries a value that differs from the stored one. Un-completing is
+// not gated; it is not a run, and the app's edit form omits "completed".
+func CheckRunAIRoadmapForUpdate(userID, roadmapID string, patch types.Roadmap) (*types.PlanLimitError, error) {
+	if patch.StartDate == nil && !patch.Completed {
+		return nil, nil
+	}
+	var rm types.Roadmap
+	err := db.Model(&types.Roadmap{}).
+		Select(roadmapGateColumns+", roadmaps.completed").
+		Where("roadmaps.roadmap_id = ? AND roadmaps.user_id = ?", roadmapID, userID).
+		Take(&rm).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	setsStart := patch.StartDate != nil &&
+		(rm.StartDate == nil || !patch.StartDate.Equal(*rm.StartDate))
+	completes := patch.Completed && !rm.Completed
+	if !setsStart && !completes {
+		return nil, nil
+	}
+	return CheckRunAIRoadmap(userID, rm)
+}
+
+// CheckCreateStartedAIRoadmap guards POST /roadmaps against saving an AI
+// roadmap that is already started or completed: the create body is stored as
+// sent, so without this a free user could skip PUT /start altogether. The app
+// never sends either field on create. legacy_free is server-owned, so it is
+// ignored here whatever the body says.
+func CheckCreateStartedAIRoadmap(userID string, body types.Roadmap) (*types.PlanLimitError, error) {
+	if body.StartDate == nil && !body.Completed {
+		return nil, nil
+	}
+	body.LegacyFree = false
+	return CheckRunAIRoadmap(userID, body)
+}
+
+// CheckCopySharedRoadmap is the plan check for copying a shared roadmap into
+// the caller's account. The copy keeps the original's type, so it follows the
+// same rule as POST /roadmaps: a self-built copy counts toward the free cap
+// (CheckCreateRoadmap), while an AI copy is free to save and gated when it is
+// started. An unknown token is allowed through so the handler returns its
+// usual 404.
+func CheckCopySharedRoadmap(userID, shareToken string) (*types.PlanLimitError, error) {
+	var rm types.Roadmap
+	err := db.Model(&types.Roadmap{}).
+		Select("roadmap_id, type").
+		Where("share_token = ?", shareToken).
+		Take(&rm).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if rm.Type == string(types.RoadmapTypeAIGenerated) {
+		return nil, nil
+	}
+	return CheckCreateRoadmap(userID)
+}
+
 // CheckRestoreRoadmap is the plan check for restoring an archived roadmap.
 // AI roadmaps skip the self-built cap (running them is gated separately);
 // everything else goes through CheckCreateRoadmap.

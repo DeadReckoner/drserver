@@ -96,7 +96,8 @@ create table if not exists public.roadmaps (
   completed  boolean not null default false,
   start_date timestamptz,
   -- production uses the roadmap_type enum; text compares the same way
-  type       text not null default 'custom_made'
+  type       text not null default 'custom_made',
+  share_token text unique
 );
 
 -- milestones/tasks carry only the columns the tests under this harness touch:
