@@ -111,6 +111,48 @@ func TestScanTrialEndingReminders_LostClaimSkipsSend(t *testing.T) {
 	assert.Empty(t, h.sent)
 }
 
+// On schedule the title is the fixed "in 2 days". A late send names the day by
+// the user's local calendar, so it never promises more time than is left.
+func TestTrialEndingTitle(t *testing.T) {
+	la, err := time.LoadLocation("America/Los_Angeles")
+	require.NoError(t, err)
+	// 18:00 on Dec 5 in Los Angeles.
+	now := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		left time.Duration
+		loc  *time.Location
+		want string
+	}{
+		{"on schedule, just inside the window", 47*time.Hour + 30*time.Minute, la, "Your Pro trial ends in 2 days"},
+		{"on schedule, an hour late", 46 * time.Hour, la, "Your Pro trial ends in 2 days"},
+		{"late, ends the next local day", 20 * time.Hour, la, "Your Pro trial ends tomorrow"},
+		{"late, ends later the same local day", 3 * time.Hour, la, "Your Pro trial ends today"},
+		{"late, past local midnight is tomorrow", 7 * time.Hour, la, "Your Pro trial ends tomorrow"},
+		{"late, two local days away", 31 * time.Hour, la, "Your Pro trial ends in 2 days"},
+		{"no location falls back to UTC", 20 * time.Hour, nil, "Your Pro trial ends today"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, trialEndingTitle(now.Add(tc.left), now, tc.loc))
+		})
+	}
+}
+
+// A reminder that goes out late (here 20h before the charge) says so.
+func TestScanTrialEndingReminders_LateSendUsesRealTimeLeft(t *testing.T) {
+	now := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
+	h := &trialHarness{candidates: []database.TrialReminderCandidate{
+		{UserID: "u1", TrialEndsAt: now.Add(20 * time.Hour)},
+	}}
+	scanTrialEndingRemindersWith(h.deps(now))()
+
+	require.Len(t, h.sent, 1)
+	assert.Equal(t, "Your Pro trial ends tomorrow", h.sent[0].title)
+	assert.Equal(t, "Your subscription starts on December 6 unless you cancel before then. You can manage it in Settings.", h.sent[0].body)
+}
+
 func TestTrialEndingBody_DefaultsToUTC(t *testing.T) {
 	ends := time.Date(2026, 1, 9, 12, 0, 0, 0, time.UTC)
 	assert.Contains(t, trialEndingBody(ends, nil), "starts on January 9 ")

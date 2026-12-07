@@ -83,6 +83,38 @@ func trialEndingBody(trialEndsAt time.Time, loc *time.Location) string {
 	)
 }
 
+// trialEndingOnTime is how much trial must be left for the reminder to count
+// as sent on schedule. The hourly scan normally sends it within an hour of the
+// 48h mark; anything well short of that is a late send.
+const trialEndingOnTime = 36 * time.Hour
+
+// trialEndingTitle renders the reminder title. On schedule it is the fixed
+// "ends in 2 days". A late send (push turned back on, or the trial re-enabled,
+// inside the last two days) says "tomorrow" or "today" by the user's local
+// calendar instead, so the title never overstates the time left and agrees
+// with the charge date in the body.
+func trialEndingTitle(trialEndsAt, now time.Time, loc *time.Location) string {
+	const inTwoDays = "Your Pro trial ends in 2 days"
+	if trialEndsAt.Sub(now) > trialEndingOnTime {
+		return inTwoDays
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	ey, em, ed := trialEndsAt.In(loc).Date()
+	ny, nm, nd := now.In(loc).Date()
+	endDay := time.Date(ey, em, ed, 0, 0, 0, 0, time.UTC)
+	today := time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)
+	switch int(endDay.Sub(today).Hours() / 24) {
+	case 0:
+		return "Your Pro trial ends today"
+	case 1:
+		return "Your Pro trial ends tomorrow"
+	default:
+		return inTwoDays
+	}
+}
+
 func scanTrialEndingRemindersWith(d trialEndingDeps) func() {
 	return func() {
 		ctx := scanCtx("scan_trial_ending")
@@ -120,9 +152,10 @@ func scanTrialEndingRemindersWith(d trialEndingDeps) func() {
 				continue
 			}
 
+			loc := d.Location(c.UserID)
 			d.Send(c.UserID, trialEndingType,
-				"Your Pro trial ends in 2 days",
-				trialEndingBody(c.TrialEndsAt, d.Location(c.UserID)),
+				trialEndingTitle(c.TrialEndsAt, now, loc),
+				trialEndingBody(c.TrialEndsAt, loc),
 				map[string]any{"type": trialEndingType},
 			)
 			d.Emit(ctx, c.UserID)
