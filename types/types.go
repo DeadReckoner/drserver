@@ -1258,6 +1258,8 @@ type Messages struct {
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	// ReplyToMessageID points at an earlier message in the same thread.
+	ReplyToMessageID *string `gorm:"type:uuid" json:"reply_to_message_id"`
 }
 
 type ThreadParticipants struct {
@@ -1288,6 +1290,71 @@ type MessageResponse struct {
 	Read      bool      `json:"read"`
 	CreatedAt time.Time `json:"created_at"`
 	User      *User     `json:"user,omitempty"`
+
+	// ReplyToMessageID is set when this message is a reply.
+	ReplyToMessageID *string `json:"reply_to_message_id"`
+	// ReplyTo is the original message. Nil when this is not a reply, or when
+	// the original was deleted or soft-deleted.
+	ReplyTo *MessageReplyPreview `json:"reply_to"`
+	// Reactions is always a non-nil slice so it serializes as [] not null.
+	Reactions []MessageReactionResponse `json:"reactions"`
+}
+
+// MessageReplyPreview is the original message a reply points at. Content is
+// the full text; the app truncates it for display.
+type MessageReplyPreview struct {
+	MessageID string    `json:"message_id"`
+	UserID    string    `json:"user_id"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Allowed message reaction values (exact strings shared with the mobile app).
+const (
+	ReactionThumbsUp    = "thumbs_up"
+	ReactionHeart       = "heart"
+	ReactionLaugh       = "laugh"
+	ReactionExclamation = "exclamation"
+	ReactionQuestion    = "question"
+)
+
+// IsValidReaction reports whether r is one of the allowed reaction values.
+func IsValidReaction(r string) bool {
+	switch r {
+	case ReactionThumbsUp, ReactionHeart, ReactionLaugh, ReactionExclamation, ReactionQuestion:
+		return true
+	}
+	return false
+}
+
+// MessageReaction is one user's reaction to one message. The primary key
+// (message_id, user_id) allows at most one reaction per user per message.
+type MessageReaction struct {
+	MessageID string    `gorm:"type:uuid;primaryKey" json:"message_id"`
+	UserID    string    `gorm:"type:uuid;primaryKey" json:"user_id"`
+	Reaction  string    `json:"reaction"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (MessageReaction) TableName() string { return "message_reactions" }
+
+// MessageReactionResponse is a reaction as it appears in a message's
+// "reactions" array.
+type MessageReactionResponse struct {
+	UserID    string    `json:"user_id"`
+	Reaction  string    `json:"reaction"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// MessageReactionChange is the result of setting or removing a reaction.
+// Reaction is nil when the user removed their reaction.
+type MessageReactionChange struct {
+	ThreadID  string
+	MessageID string
+	UserID    string
+	Reaction  *string
+	UpdatedAt time.Time
 }
 
 /******************************************************************************

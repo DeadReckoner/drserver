@@ -9,17 +9,29 @@ import (
 	"dr/server/types"
 	"dr/server/websocket"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	gorillaws "github.com/gorilla/websocket"
 	"gorm.io/gorm"
 )
 
 type MessageHandler struct {
 	db *gorm.DB
+	// notify sends push notifications for a new message. nil means
+	// sendMessageNotifications; tests replace it via SetNotifierForTest.
+	notify func(threadID, senderID, messageID, content string)
+}
+
+// SetNotifierForTest replaces the new-message push sender. Test-only.
+func (h *MessageHandler) SetNotifierForTest(fn func(threadID, senderID, messageID, content string)) {
+	h.notify = fn
 }
 
 func NewMessageHandler(db *gorm.DB) *MessageHandler {
@@ -29,27 +41,79 @@ func NewMessageHandler(db *gorm.DB) *MessageHandler {
 // Thread-specific websocket management
 type ThreadRoom struct {
 	clients   map[*gorillaws.Conn]*Client
-	broadcast chan *types.Messages
+	broadcast chan roomFrame
 	mutex     sync.Mutex
 }
 
 type Client struct {
 	UserID   string
 	ThreadID string
+	// SupportsReactions is true when the connection opened with
+	// ?features=reactions. Only those clients receive "reaction" frames:
+	// older app builds treat every incoming frame as a new chat message.
+	SupportsReactions bool
 }
 
-// WebSocket message types
+// roomFrame is a pre-marshaled frame to send to the clients in a room.
+type roomFrame struct {
+	payload []byte
+	// reactionsOnly limits delivery to clients with SupportsReactions.
+	reactionsOnly bool
+}
+
+// WebSocket frame types
+const (
+	FrameTypeMessage       = "message"
+	FrameTypeReaction      = "reaction"
+	FrameTypeReactionError = "reaction_error"
+)
+
+// IncomingMessage is a client -> server frame. A frame with no "type" is a
+// "message" frame (older app builds send only {"content": "..."}).
 type IncomingMessage struct {
-	Content string `json:"content"`
+	Type             string  `json:"type"`
+	Content          string  `json:"content"`
+	ReplyToMessageID *string `json:"reply_to_message_id"`
+	// Reaction frames
+	MessageID string `json:"message_id"`
+	// Reaction is kept raw so an explicit null (remove) can be told apart
+	// from a missing field.
+	Reaction json.RawMessage `json:"reaction"`
 }
 
+// OutgoingMessage is the server -> client "message" frame.
 type OutgoingMessage struct {
-	MessageID string `json:"message_id"`
-	ThreadID  string `json:"thread_id"`
-	UserID    string `json:"user_id"`
-	Content   string `json:"content"`
-	CreatedAt string `json:"created_at"`
+	Type             string                          `json:"type"`
+	MessageID        string                          `json:"message_id"`
+	ThreadID         string                          `json:"thread_id"`
+	UserID           string                          `json:"user_id"`
+	Content          string                          `json:"content"`
+	CreatedAt        string                          `json:"created_at"`
+	ReplyToMessageID *string                         `json:"reply_to_message_id"`
+	ReplyTo          *types.MessageReplyPreview      `json:"reply_to"`
+	Reactions        []types.MessageReactionResponse `json:"reactions"`
 }
+
+// OutgoingReaction is the server -> client "reaction" frame. Reaction is null
+// when the user removed their reaction.
+type OutgoingReaction struct {
+	Type      string  `json:"type"`
+	ThreadID  string  `json:"thread_id"`
+	MessageID string  `json:"message_id"`
+	UserID    string  `json:"user_id"`
+	Reaction  *string `json:"reaction"`
+	UpdatedAt string  `json:"updated_at"`
+}
+
+// ReactionError tells the sender a reaction was not applied, so the app can
+// undo its optimistic change.
+type ReactionError struct {
+	Type      string `json:"type"`
+	MessageID string `json:"message_id"`
+	Error     string `json:"error"`
+}
+
+const wsTimeFormat = "2006-01-02T15:04:05.999Z07:00"
 
 // Map of threadID -> ThreadRoom
 var rooms = make(map[string]*ThreadRoom)
@@ -148,7 +212,7 @@ func getOrCreateRoom(threadID string) *ThreadRoom {
 	if !exists {
 		room = &ThreadRoom{
 			clients:   make(map[*gorillaws.Conn]*Client),
-			broadcast: make(chan *types.Messages, 256),
+			broadcast: make(chan roomFrame, 256),
 		}
 		rooms[threadID] = room
 		// Start the broadcast handler for this room
@@ -157,36 +221,67 @@ func getOrCreateRoom(threadID string) *ThreadRoom {
 	return room
 }
 
-// handleBroadcast handles broadcasting messages to all clients in a thread room
+// handleBroadcast handles broadcasting frames to the clients in a thread room
 func (room *ThreadRoom) handleBroadcast() {
-	for {
-		message := <-room.broadcast
+	for frame := range room.broadcast {
+		room.deliver(frame)
+	}
+}
 
-		// Convert message to JSON
-		outMsg := OutgoingMessage{
-			MessageID: message.MessageID,
-			ThreadID:  message.ThreadID,
-			UserID:    message.UserID,
-			Content:   message.Content,
-			CreatedAt: message.CreatedAt.Format("2006-01-02T15:04:05.999Z07:00"),
-		}
-
-		msgBytes, err := json.Marshal(outMsg)
-		if err != nil {
-			log.Error(context.Background(), "Error marshaling message", err)
+// deliver writes one frame to every client in the room that should get it.
+func (room *ThreadRoom) deliver(frame roomFrame) {
+	room.mutex.Lock()
+	defer room.mutex.Unlock()
+	for conn, client := range room.clients {
+		if frame.reactionsOnly && !client.SupportsReactions {
 			continue
 		}
+		if err := conn.WriteMessage(gorillaws.TextMessage, frame.payload); err != nil {
+			log.Error(context.Background(), "Error sending message to client", err)
+			_ = conn.Close()
+			delete(room.clients, conn)
+		}
+	}
+}
 
-		room.mutex.Lock()
-		for conn := range room.clients {
-			err := conn.WriteMessage(gorillaws.TextMessage, msgBytes)
-			if err != nil {
-				log.Error(context.Background(), "Error sending message to client", err)
-				_ = conn.Close()
-				delete(room.clients, conn)
+// writeTo sends a frame to a single connection. It takes the room mutex so it
+// never writes concurrently with deliver (gorilla allows one writer at a time).
+func (room *ThreadRoom) writeTo(conn *gorillaws.Conn, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	room.mutex.Lock()
+	defer room.mutex.Unlock()
+	_ = conn.WriteMessage(gorillaws.TextMessage, b)
+}
+
+// hasFeature reports whether a comma-separated features query value (e.g.
+// "reactions" or "reactions,foo") contains want. Repeated params are also
+// accepted (?features=a&features=b).
+func hasFeature(values []string, want string) bool {
+	for _, v := range values {
+		for _, f := range strings.Split(v, ",") {
+			if strings.TrimSpace(f) == want {
+				return true
 			}
 		}
-		room.mutex.Unlock()
+	}
+	return false
+}
+
+// newOutgoingMessage builds the "message" frame for a saved message.
+func newOutgoingMessage(m types.Messages, replyTo *types.MessageReplyPreview) OutgoingMessage {
+	return OutgoingMessage{
+		Type:             FrameTypeMessage,
+		MessageID:        m.MessageID,
+		ThreadID:         m.ThreadID,
+		UserID:           m.UserID,
+		Content:          m.Content,
+		CreatedAt:        m.CreatedAt.Format(wsTimeFormat),
+		ReplyToMessageID: m.ReplyToMessageID,
+		ReplyTo:          replyTo,
+		Reactions:        []types.MessageReactionResponse{},
 	}
 }
 
@@ -217,6 +312,8 @@ func (h *MessageHandler) WSHandler(c *gin.Context) {
 		return
 	}
 
+	supportsReactions := hasFeature(c.QueryArray("features"), "reactions")
+
 	// Upgrade connection using shared upgrader
 	conn, err := websocket.UpgradeConnection(c)
 	if err != nil {
@@ -230,15 +327,16 @@ func (h *MessageHandler) WSHandler(c *gin.Context) {
 
 	// Register client
 	client := &Client{
-		UserID:   userIDStr,
-		ThreadID: threadID,
+		UserID:            userIDStr,
+		ThreadID:          threadID,
+		SupportsReactions: supportsReactions,
 	}
 
 	room.mutex.Lock()
 	room.clients[conn] = client
 	room.mutex.Unlock()
 
-	log.Info(ctx, fmt.Sprintf("WebSocket connected: user %s joined thread %s", userIDStr, threadID))
+	log.Info(ctx, fmt.Sprintf("WebSocket connected: user %s joined thread %s (reactions=%t)", userIDStr, threadID, supportsReactions))
 
 	// Read messages from client
 	for {
@@ -255,41 +353,139 @@ func (h *MessageHandler) WSHandler(c *gin.Context) {
 		var inMsg IncomingMessage
 		if err := json.Unmarshal(msgBytes, &inMsg); err != nil {
 			log.Warn(ctx, "Error parsing message from client", err)
-			// Send error back to client
-			errMsg := map[string]string{"error": "invalid message format"}
-			errBytes, _ := json.Marshal(errMsg)
-			_ = conn.WriteMessage(gorillaws.TextMessage, errBytes)
+			room.writeTo(conn, map[string]string{"error": "invalid message format"})
 			continue
 		}
 
-		// Validate content is not empty
-		if inMsg.Content == "" {
-			log.Warn(ctx, "Empty message content from client")
-			errMsg := map[string]string{"error": "message content cannot be empty"}
-			errBytes, _ := json.Marshal(errMsg)
-			_ = conn.WriteMessage(gorillaws.TextMessage, errBytes)
-			continue
+		switch inMsg.Type {
+		case "", FrameTypeMessage:
+			h.handleIncomingMessage(c, room, conn, threadID, userIDStr, inMsg)
+		case FrameTypeReaction:
+			h.handleIncomingReaction(c, room, conn, threadID, userIDStr, inMsg)
+		default:
+			room.writeTo(conn, map[string]string{"error": "unknown message type"})
 		}
-
-		// Save message to database
-		savedMessage, err := database.CreateMessage(c, threadID, userIDStr, inMsg.Content)
-		if err != nil {
-			log.Error(ctx, "Error saving message to database", threadID, err)
-			errMsg := map[string]string{"error": "failed to save message"}
-			errBytes, _ := json.Marshal(errMsg)
-			_ = conn.WriteMessage(gorillaws.TextMessage, errBytes)
-			continue
-		}
-
-		// Broadcast persisted message to all clients in this thread room
-		log.Info(ctx, "Broadcasting saved message", savedMessage.MessageID, threadID)
-		room.broadcast <- &savedMessage
-
-		// Send push notifications to other thread participants
-		go sendMessageNotifications(threadID, userIDStr, savedMessage.MessageID, inMsg.Content)
 	}
 
 	log.Info(ctx, fmt.Sprintf("WebSocket disconnected: user %s left thread %s", userIDStr, threadID))
+}
+
+// handleIncomingMessage saves a "message" frame (optionally a reply) and
+// broadcasts it to everyone in the room.
+func (h *MessageHandler) handleIncomingMessage(c *gin.Context, room *ThreadRoom, conn *gorillaws.Conn, threadID, userID string, inMsg IncomingMessage) {
+	ctx := c.Request.Context()
+
+	// Validate content is not empty
+	if inMsg.Content == "" {
+		log.Warn(ctx, "Empty message content from client")
+		room.writeTo(conn, map[string]string{"error": "message content cannot be empty"})
+		return
+	}
+
+	// An empty reply_to_message_id is the same as omitting it.
+	replyTo := inMsg.ReplyToMessageID
+	if replyTo != nil && *replyTo == "" {
+		replyTo = nil
+	}
+	if replyTo != nil {
+		if _, err := uuid.Parse(*replyTo); err != nil {
+			room.writeTo(conn, map[string]string{"error": "invalid reply_to_message_id"})
+			return
+		}
+	}
+
+	// Save message to database
+	savedMessage, replyPreview, err := database.CreateReplyMessage(c, threadID, userID, inMsg.Content, replyTo)
+	if err != nil {
+		if errors.Is(err, database.ErrMessageNotInThread) {
+			room.writeTo(conn, map[string]string{"error": "reply target not found in this thread"})
+			return
+		}
+		log.Error(ctx, "Error saving message to database", threadID, err)
+		room.writeTo(conn, map[string]string{"error": "failed to save message"})
+		return
+	}
+
+	payload, err := json.Marshal(newOutgoingMessage(savedMessage, replyPreview))
+	if err != nil {
+		log.Error(ctx, "Error marshaling message", err)
+		return
+	}
+
+	// Broadcast persisted message to all clients in this thread room
+	log.Info(ctx, "Broadcasting saved message", savedMessage.MessageID, threadID)
+	room.broadcast <- roomFrame{payload: payload}
+
+	// Send push notifications to other thread participants
+	notify := h.notify
+	if notify == nil {
+		notify = sendMessageNotifications
+	}
+	go notify(threadID, userID, savedMessage.MessageID, inMsg.Content)
+}
+
+// handleIncomingReaction applies a "reaction" frame and broadcasts the change
+// to the clients in the room that support reactions. No push notification.
+func (h *MessageHandler) handleIncomingReaction(c *gin.Context, room *ThreadRoom, conn *gorillaws.Conn, threadID, userID string, inMsg IncomingMessage) {
+	ctx := c.Request.Context()
+	fail := func(msg string) {
+		room.writeTo(conn, ReactionError{Type: FrameTypeReactionError, MessageID: inMsg.MessageID, Error: msg})
+	}
+
+	if _, err := uuid.Parse(inMsg.MessageID); err != nil {
+		fail("invalid message_id")
+		return
+	}
+
+	// "reaction": null removes; a string sets. A missing field is an error so
+	// a malformed frame never deletes a reaction by accident.
+	var reaction *string
+	switch {
+	case len(inMsg.Reaction) == 0:
+		fail("reaction is required (use null to remove)")
+		return
+	case string(inMsg.Reaction) == "null":
+		reaction = nil
+	default:
+		var r string
+		if err := json.Unmarshal(inMsg.Reaction, &r); err != nil || !types.IsValidReaction(r) {
+			fail("invalid reaction")
+			return
+		}
+		reaction = &r
+	}
+
+	change, err := database.SetMessageReaction(c, threadID, userID, inMsg.MessageID, reaction)
+	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrInvalidReaction):
+			fail("invalid reaction")
+		case errors.Is(err, database.ErrMessageNotInThread):
+			fail("message not found in this thread")
+		case errors.Is(err, database.ErrBlocked):
+			fail(database.ErrBlocked.Error())
+		case err.Error() == "access denied: user is not a participant of this thread":
+			fail("access denied")
+		default:
+			log.Error(ctx, "Error saving reaction", threadID, err)
+			fail("failed to save reaction")
+		}
+		return
+	}
+
+	payload, err := json.Marshal(OutgoingReaction{
+		Type:      FrameTypeReaction,
+		ThreadID:  change.ThreadID,
+		MessageID: change.MessageID,
+		UserID:    change.UserID,
+		Reaction:  change.Reaction,
+		UpdatedAt: change.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		log.Error(ctx, "Error marshaling reaction", err)
+		return
+	}
+	room.broadcast <- roomFrame{payload: payload, reactionsOnly: true}
 }
 
 func (h *MessageHandler) GetTotalUnreadCount(c *gin.Context) {
