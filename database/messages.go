@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"dr/server/types"
@@ -195,18 +196,16 @@ func GetThreadMessages(c *gin.Context, threadID, userID string) ([]types.Message
 		userMap[users[i].UserID] = &users[i]
 	}
 
+	// Batch-fetch reactions and reply originals (one query each)
+	reactions, replies, err := loadMessageExtras(messages)
+	if err != nil {
+		return nil, err
+	}
+
 	// Build response
 	response := make([]types.MessageResponse, len(messages))
 	for i, msg := range messages {
-		response[i] = types.MessageResponse{
-			MessageID: msg.MessageID,
-			ThreadID:  msg.ThreadID,
-			UserID:    msg.UserID,
-			Content:   msg.Content,
-			Read:      msg.Read,
-			CreatedAt: msg.CreatedAt,
-			User:      userMap[msg.UserID],
-		}
+		response[i] = buildMessageResponse(msg, userMap[msg.UserID], reactions, replies)
 	}
 
 	// Mark messages as read after retrieving them
@@ -264,11 +263,23 @@ func CalculateTotalUnreadCount(c *gin.Context, userID string) (int, error) {
 	return int(count), nil
 }
 
-// CreateMessage saves a new message to the database
-func CreateMessage(c *gin.Context, threadID, userID, content string) (types.Messages, error) {
+// ErrBlocked is returned when a participant of the thread is blocked in either
+// direction.
+var ErrBlocked = errors.New("messaging is blocked between these users")
+
+// ErrMessageNotInThread is returned when a reply or reaction targets a message
+// that does not exist, is soft-deleted, or belongs to a different thread.
+var ErrMessageNotInThread = errors.New("message not found in this thread")
+
+// ErrInvalidReaction is returned for a reaction value outside the allowed set.
+var ErrInvalidReaction = errors.New("invalid reaction")
+
+// checkThreadAccess verifies userID is an active participant of threadID and
+// that no other participant is blocked with them in either direction.
+func checkThreadAccess(c *gin.Context, threadID, userID string) error {
 	// Verify user is a participant
 	if err := VerifyThreadParticipant(c, threadID, userID); err != nil {
-		return types.Messages{}, err
+		return err
 	}
 
 	// Block gate (defense-in-depth): Remove & Block deletes the thread, but if
@@ -279,23 +290,63 @@ func CreateMessage(c *gin.Context, threadID, userID, content string) (types.Mess
 				continue
 			}
 			if BlockExistsBetween(userID, p.UserID) {
-				return types.Messages{}, errors.New("messaging is blocked between these users")
+				return ErrBlocked
 			}
 		}
+	}
+	return nil
+}
+
+// findThreadMessage loads a non-deleted message that belongs to threadID.
+func findThreadMessage(threadID, messageID string) (types.Messages, error) {
+	var msg types.Messages
+	err := db.Where("message_id = ? AND thread_id = ? AND deleted_at IS NULL", messageID, threadID).
+		First(&msg).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return types.Messages{}, ErrMessageNotInThread
+		}
+		return types.Messages{}, err
+	}
+	return msg, nil
+}
+
+// CreateMessage saves a new message to the database
+func CreateMessage(c *gin.Context, threadID, userID, content string) (types.Messages, error) {
+	msg, _, err := CreateReplyMessage(c, threadID, userID, content, nil)
+	return msg, err
+}
+
+// CreateReplyMessage saves a new message. When replyToMessageID is non-nil it
+// must name a non-deleted message in the same thread (ErrMessageNotInThread
+// otherwise, and nothing is saved); the original is returned as a preview.
+func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyToMessageID *string) (types.Messages, *types.MessageReplyPreview, error) {
+	if err := checkThreadAccess(c, threadID, userID); err != nil {
+		return types.Messages{}, nil, err
+	}
+
+	var replyTo *types.MessageReplyPreview
+	if replyToMessageID != nil {
+		original, err := findThreadMessage(threadID, *replyToMessageID)
+		if err != nil {
+			return types.Messages{}, nil, err
+		}
+		replyTo = toReplyPreview(original)
 	}
 
 	// Create message
 	message := types.Messages{
-		MessageID: uuid.NewString(),
-		ThreadID:  threadID,
-		UserID:    userID,
-		Content:   content,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		MessageID:        uuid.NewString(),
+		ThreadID:         threadID,
+		UserID:           userID,
+		Content:          content,
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+		ReplyToMessageID: replyToMessageID,
 	}
 
 	if err := db.Create(&message).Error; err != nil {
-		return types.Messages{}, err
+		return types.Messages{}, nil, err
 	}
 
 	// Update thread's updated_at timestamp
@@ -306,7 +357,151 @@ func CreateMessage(c *gin.Context, threadID, userID, content string) (types.Mess
 		log.Printf("Warning: Failed to update last_sent_message for thread %s: %v", threadID, err)
 	}
 
-	return message, nil
+	return message, replyTo, nil
+}
+
+// SetMessageReaction sets, changes or (reaction == nil) removes userID's
+// reaction to messageID. The caller must be an active, unblocked participant
+// of threadID and the message must be a non-deleted message in that thread.
+// Setting is an upsert on (message_id, user_id); removing is a DELETE.
+func SetMessageReaction(c *gin.Context, threadID, userID, messageID string, reaction *string) (types.MessageReactionChange, error) {
+	if reaction != nil && !types.IsValidReaction(*reaction) {
+		return types.MessageReactionChange{}, ErrInvalidReaction
+	}
+	if err := checkThreadAccess(c, threadID, userID); err != nil {
+		return types.MessageReactionChange{}, err
+	}
+	if _, err := findThreadMessage(threadID, messageID); err != nil {
+		return types.MessageReactionChange{}, err
+	}
+
+	change := types.MessageReactionChange{
+		ThreadID:  threadID,
+		MessageID: messageID,
+		UserID:    userID,
+		Reaction:  reaction,
+	}
+
+	if reaction == nil {
+		err := db.Where("message_id = ? AND user_id = ?", messageID, userID).
+			Delete(&types.MessageReaction{}).Error
+		if err != nil {
+			return types.MessageReactionChange{}, err
+		}
+		change.UpdatedAt = time.Now().UTC()
+		return change, nil
+	}
+
+	var updatedAt time.Time
+	err := db.Raw(`
+		INSERT INTO message_reactions (message_id, user_id, reaction)
+		VALUES (?, ?, ?)
+		ON CONFLICT (message_id, user_id)
+		DO UPDATE SET reaction = EXCLUDED.reaction, updated_at = now()
+		RETURNING updated_at
+	`, messageID, userID, *reaction).Row().Scan(&updatedAt)
+	if err != nil {
+		return types.MessageReactionChange{}, err
+	}
+	change.UpdatedAt = updatedAt
+	return change, nil
+}
+
+// toReplyPreview converts an original message into a reply preview.
+func toReplyPreview(m types.Messages) *types.MessageReplyPreview {
+	return &types.MessageReplyPreview{
+		MessageID: m.MessageID,
+		UserID:    m.UserID,
+		Content:   m.Content,
+		CreatedAt: m.CreatedAt,
+	}
+}
+
+// messageExtrasChunkSize caps how many ids go into one "message_id IN (...)"
+// lookup. Postgres allows at most 65,535 bind parameters per statement, and
+// threads are loaded unpaginated, so a single IN over every message would fail
+// the whole request on a very long thread.
+const messageExtrasChunkSize = 1000
+
+// loadMessageExtras fetches the reactions for all the given messages and the
+// non-deleted reply originals, each in batches of messageExtrasChunkSize ids
+// (one query each for any normally sized thread). Reactions are keyed by
+// message_id; replies by the original's message_id.
+func loadMessageExtras(messages []types.Messages) (map[string][]types.MessageReactionResponse, map[string]*types.MessageReplyPreview, error) {
+	reactions := make(map[string][]types.MessageReactionResponse)
+	replies := make(map[string]*types.MessageReplyPreview)
+	if len(messages) == 0 {
+		return reactions, replies, nil
+	}
+
+	messageIDs := make([]string, 0, len(messages))
+	replyIDSet := make(map[string]struct{})
+	for _, m := range messages {
+		messageIDs = append(messageIDs, m.MessageID)
+		if m.ReplyToMessageID != nil {
+			replyIDSet[*m.ReplyToMessageID] = struct{}{}
+		}
+	}
+
+	// A message's reactions all come back in the chunk that holds its id, so
+	// the per-message created_at order survives the batching.
+	for chunk := range slices.Chunk(messageIDs, messageExtrasChunkSize) {
+		var rows []types.MessageReaction
+		if err := db.Where("message_id IN ?", chunk).
+			Order("created_at ASC").
+			Find(&rows).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, r := range rows {
+			reactions[r.MessageID] = append(reactions[r.MessageID], types.MessageReactionResponse{
+				UserID:    r.UserID,
+				Reaction:  r.Reaction,
+				UpdatedAt: r.UpdatedAt,
+			})
+		}
+	}
+
+	if len(replyIDSet) > 0 {
+		replyIDs := make([]string, 0, len(replyIDSet))
+		for id := range replyIDSet {
+			replyIDs = append(replyIDs, id)
+		}
+		for chunk := range slices.Chunk(replyIDs, messageExtrasChunkSize) {
+			var originals []types.Messages
+			if err := db.Where("message_id IN ? AND deleted_at IS NULL", chunk).
+				Find(&originals).Error; err != nil {
+				return nil, nil, err
+			}
+			for _, o := range originals {
+				replies[o.MessageID] = toReplyPreview(o)
+			}
+		}
+	}
+
+	return reactions, replies, nil
+}
+
+// buildMessageResponse assembles a MessageResponse. Reactions is always a
+// non-nil slice; ReplyTo is nil unless the original is present in replies.
+func buildMessageResponse(msg types.Messages, user *types.User, reactions map[string][]types.MessageReactionResponse, replies map[string]*types.MessageReplyPreview) types.MessageResponse {
+	resp := types.MessageResponse{
+		MessageID:        msg.MessageID,
+		ThreadID:         msg.ThreadID,
+		UserID:           msg.UserID,
+		Content:          msg.Content,
+		Read:             msg.Read,
+		CreatedAt:        msg.CreatedAt,
+		User:             user,
+		ReplyToMessageID: msg.ReplyToMessageID,
+		Reactions:        reactions[msg.MessageID],
+	}
+	if resp.Reactions == nil {
+		resp.Reactions = []types.MessageReactionResponse{}
+	}
+	if msg.ReplyToMessageID != nil {
+		resp.ReplyTo = replies[*msg.ReplyToMessageID]
+	}
+	return resp
 }
 
 // GetThreadParticipants returns all participants of a thread
@@ -352,32 +547,20 @@ func GetMessageByID(c *gin.Context, messageID, userID string) (*types.MessageRes
 		return nil, err
 	}
 
-	// Get user information
-	var user types.User
-	var response types.MessageResponse
-
-	if err := db.Where("user_id = ?", message.UserID).First(&user).Error; err == nil {
-		response = types.MessageResponse{
-			MessageID: message.MessageID,
-			ThreadID:  message.ThreadID,
-			UserID:    message.UserID,
-			Content:   message.Content,
-			Read:      message.Read,
-			CreatedAt: message.CreatedAt,
-			User:      &user,
-		}
-	} else {
-		// If user not found, still return message but without user object
-		response = types.MessageResponse{
-			MessageID: message.MessageID,
-			ThreadID:  message.ThreadID,
-			UserID:    message.UserID,
-			Content:   message.Content,
-			Read:      message.Read,
-			CreatedAt: message.CreatedAt,
-			User:      nil,
-		}
+	reactions, replies, err := loadMessageExtras([]types.Messages{message})
+	if err != nil {
+		return nil, err
 	}
+
+	// Get user information. If the sender is not found, still return the
+	// message but without a user object.
+	var userPtr *types.User
+	var user types.User
+	if err := db.Where("user_id = ?", message.UserID).First(&user).Error; err == nil {
+		userPtr = &user
+	}
+
+	response := buildMessageResponse(message, userPtr, reactions, replies)
 
 	return &response, nil
 }
