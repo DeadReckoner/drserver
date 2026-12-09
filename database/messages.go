@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"errors"
 	"log"
 	"slices"
@@ -299,8 +300,14 @@ func checkThreadAccess(c *gin.Context, threadID, userID string) error {
 
 // findThreadMessage loads a non-deleted message that belongs to threadID.
 func findThreadMessage(threadID, messageID string) (types.Messages, error) {
+	return findThreadMessageIn(db, threadID, messageID)
+}
+
+// findThreadMessageIn is findThreadMessage on the given handle, for callers
+// that need their own context.
+func findThreadMessageIn(tx *gorm.DB, threadID, messageID string) (types.Messages, error) {
 	var msg types.Messages
-	err := db.Where("message_id = ? AND thread_id = ? AND deleted_at IS NULL", messageID, threadID).
+	err := tx.Where("message_id = ? AND thread_id = ? AND deleted_at IS NULL", messageID, threadID).
 		First(&msg).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -334,14 +341,17 @@ func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyT
 		replyTo = toReplyPreview(original)
 	}
 
-	// Create message
+	// Create message. Timestamps are cut to Postgres' microsecond precision so
+	// the frame built from this value matches the one another server machine
+	// builds after loading the row (see GetRelayedMessage).
+	now := time.Now().Truncate(time.Microsecond)
 	message := types.Messages{
 		MessageID:        uuid.NewString(),
 		ThreadID:         threadID,
 		UserID:           userID,
 		Content:          content,
-		CreatedAt:        time.Now(),
-		UpdatedAt:        time.Now(),
+		CreatedAt:        now,
+		UpdatedAt:        now,
 		ReplyToMessageID: replyToMessageID,
 	}
 
@@ -358,6 +368,36 @@ func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyT
 	}
 
 	return message, replyTo, nil
+}
+
+// GetRelayedMessage loads a saved, non-deleted message of threadID and, for a
+// reply, a preview of the original (nil when the original is gone). It does
+// no access check: it is used by the cross-machine chat relay to build the
+// same "message" frame the saving machine sent, for clients that already
+// passed the participant check when they connected. ctx bounds the queries.
+func GetRelayedMessage(ctx context.Context, threadID, messageID string) (types.Messages, *types.MessageReplyPreview, error) {
+	tx := db.WithContext(ctx)
+	msg, err := findThreadMessageIn(tx, threadID, messageID)
+	if err != nil {
+		return types.Messages{}, nil, err
+	}
+	var replyTo *types.MessageReplyPreview
+	if msg.ReplyToMessageID != nil {
+		original, err := findThreadMessageIn(tx, threadID, *msg.ReplyToMessageID)
+		switch {
+		case err == nil:
+			replyTo = toReplyPreview(original)
+		case !errors.Is(err, ErrMessageNotInThread):
+			return types.Messages{}, nil, err
+		}
+	}
+	return msg, replyTo, nil
+}
+
+// NotifyChannel sends a Postgres NOTIFY on channel with payload, through the
+// shared pool (no dedicated connection). Postgres caps payloads at 8000 bytes.
+func NotifyChannel(ctx context.Context, channel, payload string) error {
+	return db.WithContext(ctx).Exec("SELECT pg_notify(?, ?)", channel, payload).Error
 }
 
 // SetMessageReaction sets, changes or (reaction == nil) removes userID's
