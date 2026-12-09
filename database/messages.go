@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"errors"
 	"log"
 	"slices"
@@ -334,14 +335,17 @@ func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyT
 		replyTo = toReplyPreview(original)
 	}
 
-	// Create message
+	// Create message. Timestamps are cut to Postgres' microsecond precision so
+	// the frame built from this value matches the one another server machine
+	// builds after loading the row (see GetRelayedMessage).
+	now := time.Now().Truncate(time.Microsecond)
 	message := types.Messages{
 		MessageID:        uuid.NewString(),
 		ThreadID:         threadID,
 		UserID:           userID,
 		Content:          content,
-		CreatedAt:        time.Now(),
-		UpdatedAt:        time.Now(),
+		CreatedAt:        now,
+		UpdatedAt:        now,
 		ReplyToMessageID: replyToMessageID,
 	}
 
@@ -358,6 +362,35 @@ func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyT
 	}
 
 	return message, replyTo, nil
+}
+
+// GetRelayedMessage loads a saved, non-deleted message of threadID and, for a
+// reply, a preview of the original (nil when the original is gone). It does
+// no access check: it is used by the cross-machine chat relay to build the
+// same "message" frame the saving machine sent, for clients that already
+// passed the participant check when they connected.
+func GetRelayedMessage(threadID, messageID string) (types.Messages, *types.MessageReplyPreview, error) {
+	msg, err := findThreadMessage(threadID, messageID)
+	if err != nil {
+		return types.Messages{}, nil, err
+	}
+	var replyTo *types.MessageReplyPreview
+	if msg.ReplyToMessageID != nil {
+		original, err := findThreadMessage(threadID, *msg.ReplyToMessageID)
+		switch {
+		case err == nil:
+			replyTo = toReplyPreview(original)
+		case !errors.Is(err, ErrMessageNotInThread):
+			return types.Messages{}, nil, err
+		}
+	}
+	return msg, replyTo, nil
+}
+
+// NotifyChannel sends a Postgres NOTIFY on channel with payload, through the
+// shared pool (no dedicated connection). Postgres caps payloads at 8000 bytes.
+func NotifyChannel(ctx context.Context, channel, payload string) error {
+	return db.WithContext(ctx).Exec("SELECT pg_notify(?, ?)", channel, payload).Error
 }
 
 // SetMessageReaction sets, changes or (reaction == nil) removes userID's

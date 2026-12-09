@@ -24,9 +24,21 @@ import (
 
 type MessageHandler struct {
 	db *gorm.DB
+	// hub holds this instance's thread rooms and relays chat events to the
+	// other server machines.
+	hub *ChatHub
 	// notify sends push notifications for a new message. nil means
 	// sendMessageNotifications; tests replace it via SetNotifierForTest.
 	notify func(threadID, senderID, messageID, content string)
+}
+
+// chatHub returns the handler's hub, or DefaultChatHub for a zero-value
+// handler.
+func (h *MessageHandler) chatHub() *ChatHub {
+	if h.hub == nil {
+		return defaultChatHub
+	}
+	return h.hub
 }
 
 // SetNotifierForTest replaces the new-message push sender. Test-only.
@@ -34,8 +46,15 @@ func (h *MessageHandler) SetNotifierForTest(fn func(threadID, senderID, messageI
 	h.notify = fn
 }
 
+// NewMessageHandler returns a handler on the process-wide DefaultChatHub.
 func NewMessageHandler(db *gorm.DB) *MessageHandler {
-	return &MessageHandler{db: db}
+	return NewMessageHandlerWithHub(db, defaultChatHub)
+}
+
+// NewMessageHandlerWithHub returns a handler on the given hub. Tests use it to
+// run several independent "server instances" in one process.
+func NewMessageHandlerWithHub(db *gorm.DB, hub *ChatHub) *MessageHandler {
+	return &MessageHandler{db: db, hub: hub}
 }
 
 // Thread-specific websocket management
@@ -114,10 +133,6 @@ type ReactionError struct {
 }
 
 const wsTimeFormat = "2006-01-02T15:04:05.999Z07:00"
-
-// Map of threadID -> ThreadRoom
-var rooms = make(map[string]*ThreadRoom)
-var roomsMutex = &sync.Mutex{}
 
 // ============================================================================
 // REST API Handlers for Threads and Messages
@@ -202,24 +217,6 @@ func (h *MessageHandler) GetMessages(c *gin.Context) {
 // ============================================================================
 // WebSocket Handlers
 // ============================================================================
-
-// getOrCreateRoom gets an existing room or creates a new one for a thread
-func getOrCreateRoom(threadID string) *ThreadRoom {
-	roomsMutex.Lock()
-	defer roomsMutex.Unlock()
-
-	room, exists := rooms[threadID]
-	if !exists {
-		room = &ThreadRoom{
-			clients:   make(map[*gorillaws.Conn]*Client),
-			broadcast: make(chan roomFrame, 256),
-		}
-		rooms[threadID] = room
-		// Start the broadcast handler for this room
-		go room.handleBroadcast()
-	}
-	return room
-}
 
 // handleBroadcast handles broadcasting frames to the clients in a thread room
 func (room *ThreadRoom) handleBroadcast() {
@@ -323,7 +320,7 @@ func (h *MessageHandler) WSHandler(c *gin.Context) {
 	defer func() { _ = conn.Close() }()
 
 	// Get or create room for this thread
-	room := getOrCreateRoom(threadID)
+	room := h.chatHub().room(threadID)
 
 	// Register client
 	client := &Client{
@@ -416,6 +413,9 @@ func (h *MessageHandler) handleIncomingMessage(c *gin.Context, room *ThreadRoom,
 	log.Info(ctx, "Broadcasting saved message", savedMessage.MessageID, threadID)
 	room.broadcast <- roomFrame{payload: payload}
 
+	// Relay to clients on the other server machines. Never fails the send.
+	h.chatHub().publishMessage(ctx, threadID, savedMessage.MessageID)
+
 	// Send push notifications to other thread participants
 	notify := h.notify
 	if notify == nil {
@@ -473,19 +473,23 @@ func (h *MessageHandler) handleIncomingReaction(c *gin.Context, room *ThreadRoom
 		return
 	}
 
-	payload, err := json.Marshal(OutgoingReaction{
+	frame := OutgoingReaction{
 		Type:      FrameTypeReaction,
 		ThreadID:  change.ThreadID,
 		MessageID: change.MessageID,
 		UserID:    change.UserID,
 		Reaction:  change.Reaction,
 		UpdatedAt: change.UpdatedAt.UTC().Format(time.RFC3339Nano),
-	})
+	}
+	payload, err := json.Marshal(frame)
 	if err != nil {
 		log.Error(ctx, "Error marshaling reaction", err)
 		return
 	}
 	room.broadcast <- roomFrame{payload: payload, reactionsOnly: true}
+
+	// Relay to clients on the other server machines. Never fails the change.
+	h.chatHub().publishReaction(ctx, frame)
 }
 
 func (h *MessageHandler) GetTotalUnreadCount(c *gin.Context) {

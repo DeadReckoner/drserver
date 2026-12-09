@@ -4,6 +4,7 @@ import (
 	"context"
 	"dr/server/analytics"
 	"dr/server/api"
+	"dr/server/api/handlers"
 	"dr/server/database"
 	"dr/server/notifications/jobs"
 	"dr/server/observability"
@@ -135,10 +136,17 @@ func main() {
 	// needs something to health check, and a wedged scheduler should be
 	// restartable. It is not attached to the public http_service, so these
 	// routes are only reachable inside the private network.
+	relayCtx, stopRelay := context.WithCancel(ctx)
+	defer stopRelay()
+
 	var handler http.Handler
 	if role.runsWeb() {
 		handler = api.NewRouter(db)
 		log.Printf("[%s] API routes registered", role)
+
+		// Relay chat events between machines: one dedicated LISTEN
+		// connection per machine, reconnecting with backoff (drserver#132).
+		go handlers.DefaultChatHub().Listen(relayCtx, os.Getenv("DATABASE_URL"))
 	} else {
 		handler = api.NewHealthOnlyRouter(db)
 		log.Printf("[%s] health-only routes registered", role)
@@ -176,6 +184,8 @@ func main() {
 			log.Println("Scheduler shutdown timed out; in-flight jobs were interrupted")
 		}
 	}
+
+	stopRelay()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Fatalf("Server forced to shutdown: %s", err)

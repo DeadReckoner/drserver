@@ -60,6 +60,10 @@ import (
 // database.* functions (which read that global) hit the container.
 var testDB *gorm.DB
 
+// testDSN is the connection string for the same database, for tests that need
+// their own dedicated connection (the chat relay's LISTEN).
+var testDSN string
+
 // bootstrapSQL creates exactly what the notification migrations assume exists:
 // the Supabase roles + auth.uid() referenced by GRANTs and RLS policies, and
 // the users/roadmaps tables that the settings/override foreign keys point at.
@@ -229,6 +233,7 @@ func runSuite(m *testing.M) (int, error) {
 		}
 	}
 
+	testDSN = dsn
 	gdb, err := openWithRetry(dsn)
 	if err != nil {
 		return 1, fmt.Errorf("open db: %w", err)
