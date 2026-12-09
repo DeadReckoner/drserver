@@ -88,6 +88,31 @@ func TestChatRelay_SkipsUnknownThreadsAndBadPayloads(t *testing.T) {
 	expectNoFrame(t, modern)
 }
 
+// A room whose buffer is full (stuck behind a client write) must not hold up
+// the listener, which serves every thread on the machine: the relayed frame
+// is dropped instead.
+func TestChatRelay_FullRoomBufferDoesNotBlockTheListener(t *testing.T) {
+	hub := NewChatHub()
+	// A room nobody drains, with its one-frame buffer already full.
+	stuck := &ThreadRoom{clients: make(map[*gorillaws.Conn]*Client), broadcast: make(chan roomFrame, 1)}
+	stuck.broadcast <- roomFrame{payload: []byte("{}")}
+	hub.roomsMu.Lock()
+	hub.rooms["t1"] = stuck
+	hub.roomsMu.Unlock()
+
+	delivered := make(chan bool, 1)
+	go func() {
+		delivered <- hub.handleNotification(context.Background(), reactionNotification(t, "other-instance", "t1"))
+	}()
+	select {
+	case ok := <-delivered:
+		assert.False(t, ok, "frame for a full room must be dropped")
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleNotification blocked on a full room buffer")
+	}
+	assert.Len(t, stuck.broadcast, 1, "nothing was added to the full buffer")
+}
+
 func TestChatRelay_PublishSendsOnlyIdsTaggedWithInstance(t *testing.T) {
 	hub := NewChatHub()
 	var channel, payload string

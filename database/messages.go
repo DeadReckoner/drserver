@@ -300,8 +300,14 @@ func checkThreadAccess(c *gin.Context, threadID, userID string) error {
 
 // findThreadMessage loads a non-deleted message that belongs to threadID.
 func findThreadMessage(threadID, messageID string) (types.Messages, error) {
+	return findThreadMessageIn(db, threadID, messageID)
+}
+
+// findThreadMessageIn is findThreadMessage on the given handle, for callers
+// that need their own context.
+func findThreadMessageIn(tx *gorm.DB, threadID, messageID string) (types.Messages, error) {
 	var msg types.Messages
-	err := db.Where("message_id = ? AND thread_id = ? AND deleted_at IS NULL", messageID, threadID).
+	err := tx.Where("message_id = ? AND thread_id = ? AND deleted_at IS NULL", messageID, threadID).
 		First(&msg).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -368,15 +374,16 @@ func CreateReplyMessage(c *gin.Context, threadID, userID, content string, replyT
 // reply, a preview of the original (nil when the original is gone). It does
 // no access check: it is used by the cross-machine chat relay to build the
 // same "message" frame the saving machine sent, for clients that already
-// passed the participant check when they connected.
-func GetRelayedMessage(threadID, messageID string) (types.Messages, *types.MessageReplyPreview, error) {
-	msg, err := findThreadMessage(threadID, messageID)
+// passed the participant check when they connected. ctx bounds the queries.
+func GetRelayedMessage(ctx context.Context, threadID, messageID string) (types.Messages, *types.MessageReplyPreview, error) {
+	tx := db.WithContext(ctx)
+	msg, err := findThreadMessageIn(tx, threadID, messageID)
 	if err != nil {
 		return types.Messages{}, nil, err
 	}
 	var replyTo *types.MessageReplyPreview
 	if msg.ReplyToMessageID != nil {
-		original, err := findThreadMessage(threadID, *msg.ReplyToMessageID)
+		original, err := findThreadMessageIn(tx, threadID, *msg.ReplyToMessageID)
 		switch {
 		case err == nil:
 			replyTo = toReplyPreview(original)

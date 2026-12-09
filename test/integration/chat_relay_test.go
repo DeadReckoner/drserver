@@ -9,9 +9,14 @@ package integration
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +24,7 @@ import (
 	"dr/server/internal/testutil"
 
 	gorillaws "github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
 )
 
 // pushRecorder records push-notification calls instead of dispatching them.
@@ -43,10 +49,20 @@ func (p *pushRecorder) snapshot() []string {
 // and an HTTP server whose message handler uses that hub.
 func startInstance(t *testing.T, pushes *pushRecorder) (*handlers.ChatHub, *httptest.Server) {
 	t.Helper()
+	return startInstanceOn(t, pushes, testDSN, nil)
+}
+
+// startInstanceOn is startInstance with the listener connecting to dsn, and
+// an optional hook to adjust the hub before it starts listening.
+func startInstanceOn(t *testing.T, pushes *pushRecorder, dsn string, configure func(*handlers.ChatHub)) (*handlers.ChatHub, *httptest.Server) {
+	t.Helper()
 	hub := handlers.NewChatHub()
+	if configure != nil {
+		configure(hub)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { hub.Listen(ctx, testDSN); close(done) }()
+	go func() { hub.Listen(ctx, dsn); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -241,4 +257,169 @@ func TestChatRelay_RelayFailureDoesNotFailSend(t *testing.T) {
 	if n := len(pushes.snapshot()); n != 1 {
 		t.Fatalf("pushes with relay down: got %d, want 1", n)
 	}
+}
+
+// stallProxy is a TCP proxy in front of Postgres that can make the
+// connections it currently carries go silent: bytes stop flowing in both
+// directions and nothing is closed, which is what a path that dies without a
+// FIN or RST looks like to the client. Connections made afterwards work.
+type stallProxy struct {
+	ln     net.Listener
+	target string
+
+	mu    sync.Mutex
+	pairs []*proxyPair
+}
+
+type proxyPair struct {
+	client, upstream net.Conn
+	stalled          atomic.Bool
+}
+
+func newStallProxy(t *testing.T, target string) *stallProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("stall proxy listen: %v", err)
+	}
+	p := &stallProxy{ln: ln, target: target}
+	go p.serve()
+	t.Cleanup(p.close)
+	return p
+}
+
+func (p *stallProxy) serve() {
+	for {
+		client, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		upstream, err := net.Dial("tcp", p.target)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		pair := &proxyPair{client: client, upstream: upstream}
+		p.mu.Lock()
+		p.pairs = append(p.pairs, pair)
+		p.mu.Unlock()
+		go pair.pipe(upstream, client)
+		go pair.pipe(client, upstream)
+	}
+}
+
+// pipe copies src to dst until the pair is stalled; from then on it swallows
+// what it reads and closes nothing.
+func (pp *proxyPair) pipe(dst, src net.Conn) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if pp.stalled.Load() {
+			if err != nil {
+				return
+			}
+			continue
+		}
+		if err != nil {
+			_ = dst.Close()
+			return
+		}
+		if _, err := dst.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+// accepted is how many client connections the proxy has carried so far.
+func (p *stallProxy) accepted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.pairs)
+}
+
+// stallExisting silences every connection the proxy carries right now.
+func (p *stallProxy) stallExisting() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pair := range p.pairs {
+		pair.stalled.Store(true)
+	}
+}
+
+func (p *stallProxy) close() {
+	_ = p.ln.Close()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pair := range p.pairs {
+		_ = pair.client.Close()
+		_ = pair.upstream.Close()
+	}
+}
+
+// A LISTEN connection that dies without a reset gets no error from the
+// network, so the listener has to notice on its own: after a quiet spell it
+// pings Postgres, and when the ping gets no answer it reconnects.
+func TestChatRelay_ListenerReplacesSilentlyDeadConnection(t *testing.T) {
+	cfg, err := pgx.ParseConfig(testDSN)
+	if err != nil {
+		t.Fatalf("parse test DSN: %v", err)
+	}
+	if strings.HasPrefix(cfg.Host, "/") || cfg.TLSConfig != nil {
+		t.Skip("needs a plain TCP connection to the test database to put a proxy in front of it")
+	}
+	proxy := newStallProxy(t, net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))))
+	proxied := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.User, cfg.Password),
+		Host:     proxy.ln.Addr().String(),
+		Path:     "/" + cfg.Database,
+		RawQuery: "sslmode=disable",
+	}
+
+	alice, bob := createUser(t, "UTC"), createUser(t, "UTC")
+	thread := chatThread(t, alice, bob)
+	pushes := &pushRecorder{}
+
+	// Instance A talks to Postgres directly. Instance B's listener goes
+	// through the proxy and checks its connection after 300ms of quiet.
+	_, srvA := startInstance(t, pushes)
+	hubB, srvB := startInstanceOn(t, pushes, proxied.String(), func(h *handlers.ChatHub) {
+		h.SetListenTimingForTest(300*time.Millisecond, 300*time.Millisecond)
+	})
+	aliceA := dialThread(t, srvA, thread, alice, "")
+	bobB := dialThread(t, srvB, thread, bob, "")
+
+	relayed := func(content string) {
+		t.Helper()
+		writeFrame(t, aliceA, map[string]any{"type": "message", "content": content})
+		if f := readFrame(t, aliceA); f["content"] != content {
+			t.Fatalf("local frame: %v", f)
+		}
+		if f := readFrame(t, bobB); f["type"] != "message" || f["content"] != content {
+			t.Fatalf("relayed frame: %v", f)
+		}
+	}
+
+	relayed("before the connection dies")
+
+	// A healthy but quiet connection survives several health checks: no
+	// reconnect, and a notification after them still arrives.
+	time.Sleep(1200 * time.Millisecond)
+	if n := proxy.accepted(); n != 1 || !hubB.Listening() {
+		t.Fatalf("healthy quiet connection was replaced: %d connections, listening=%t", n, hubB.Listening())
+	}
+	relayed("after quiet health checks")
+
+	// The path dies silently. The listener must open a new connection.
+	proxy.stallExisting()
+	deadline := time.Now().Add(15 * time.Second)
+	for proxy.accepted() < 2 || !hubB.Listening() {
+		if time.Now().After(deadline) {
+			t.Fatalf("listener did not replace the dead connection: %d connections, listening=%t",
+				proxy.accepted(), hubB.Listening())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	relayed("after the reconnect")
 }

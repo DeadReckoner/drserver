@@ -18,11 +18,18 @@ package handlers
 //   - The relay never sends push notifications; the saving machine does that
 //     once.
 //   - A relay failure is logged and never fails the send or local delivery.
+//   - The listener never trusts a quiet connection: after relayIdleCheck
+//     without a notification it pings Postgres and reconnects if the ping
+//     fails, so a connection that died without a reset is noticed quickly.
+//   - The listener never waits on one room: a relayed frame for a room whose
+//     buffer is full is dropped and logged, so one stuck thread cannot hold
+//     up relayed delivery for the others.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +41,7 @@ import (
 	"github.com/google/uuid"
 	gorillaws "github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // chatRelayChannel is the Postgres NOTIFY channel for chat events.
@@ -50,6 +58,18 @@ const (
 	relayMinBackoff       = time.Second
 	relayMaxBackoff       = 30 * time.Second
 	relayMaxPayloadLength = 8000 // Postgres NOTIFY payload limit
+
+	// relayIdleCheck is how long the listener waits for a notification
+	// before it checks that the connection still works. relayPingTimeout
+	// bounds that check, so a silently dead connection is replaced after at
+	// most relayIdleCheck + relayPingTimeout (plus the reconnect backoff).
+	relayIdleCheck   = 30 * time.Second
+	relayPingTimeout = 5 * time.Second
+	// relayConnectTimeout bounds connecting and LISTEN when the DSN sets no
+	// connect_timeout of its own.
+	relayConnectTimeout = 10 * time.Second
+	// relayLoadTimeout bounds loading a relayed message on the listener.
+	relayLoadTimeout = 5 * time.Second
 )
 
 // relayEvent is the NOTIFY payload. Keys are short to keep it small.
@@ -76,6 +96,10 @@ type ChatHub struct {
 	publishMu sync.RWMutex
 	publish   func(ctx context.Context, channel, payload string) error
 
+	// Listener health-check timing; see relayIdleCheck and relayPingTimeout.
+	idleCheck   time.Duration
+	pingTimeout time.Duration
+
 	listening atomic.Bool
 }
 
@@ -83,9 +107,11 @@ type ChatHub struct {
 // publishes through database.NotifyChannel.
 func NewChatHub() *ChatHub {
 	return &ChatHub{
-		instanceID: uuid.NewString(),
-		rooms:      make(map[string]*ThreadRoom),
-		publish:    database.NotifyChannel,
+		instanceID:  uuid.NewString(),
+		rooms:       make(map[string]*ThreadRoom),
+		publish:     database.NotifyChannel,
+		idleCheck:   relayIdleCheck,
+		pingTimeout: relayPingTimeout,
 	}
 }
 
@@ -106,6 +132,13 @@ func (h *ChatHub) SetPublisherForTest(fn func(ctx context.Context, channel, payl
 	h.publishMu.Lock()
 	defer h.publishMu.Unlock()
 	h.publish = fn
+}
+
+// SetListenTimingForTest shortens the listener's health-check timing. Call it
+// before Listen. Test-only.
+func (h *ChatHub) SetListenTimingForTest(idleCheck, pingTimeout time.Duration) {
+	h.idleCheck = idleCheck
+	h.pingTimeout = pingTimeout
 }
 
 // room gets the room for a thread, creating it (and its broadcast loop) if
@@ -198,7 +231,9 @@ func (h *ChatHub) handleNotification(ctx context.Context, payload string) bool {
 	var frame roomFrame
 	switch ev.Kind {
 	case relayKindMessage:
-		msg, replyTo, err := database.GetRelayedMessage(ev.ThreadID, ev.MessageID)
+		loadCtx, cancel := context.WithTimeout(ctx, relayLoadTimeout)
+		msg, replyTo, err := database.GetRelayedMessage(loadCtx, ev.ThreadID, ev.MessageID)
+		cancel()
 		if err != nil {
 			if !errors.Is(err, database.ErrMessageNotInThread) {
 				log.Error(ctx, "chat relay: load message", ev.ThreadID, ev.MessageID, err)
@@ -232,8 +267,15 @@ func (h *ChatHub) handleNotification(ctx context.Context, payload string) bool {
 		return false
 	}
 
-	room.broadcast <- frame
-	return true
+	// Never block the listener on one room: it serves every thread on this
+	// machine. A full buffer means the room is stuck behind a client write.
+	select {
+	case room.broadcast <- frame:
+		return true
+	default:
+		log.Warn(ctx, "chat relay: room buffer full, dropped relayed frame", ev.Kind, ev.ThreadID, ev.MessageID)
+		return false
+	}
 }
 
 // Listen holds one dedicated LISTEN connection to dsn (not from the GORM
@@ -273,6 +315,9 @@ func (h *ChatHub) listenOnce(ctx context.Context, dsn string) (established bool,
 	// Simple protocol, as database.Connect uses, so a pooler in front of
 	// Postgres never sees prepared statements from this connection.
 	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	if cfg.ConnectTimeout == 0 {
+		cfg.ConnectTimeout = relayConnectTimeout
+	}
 
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
@@ -285,19 +330,44 @@ func (h *ChatHub) listenOnce(ctx context.Context, dsn string) (established bool,
 		_ = conn.Close(closeCtx)
 	}()
 
-	if _, err := conn.Exec(ctx, "LISTEN "+chatRelayChannel); err != nil {
+	listenCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+	_, err = conn.Exec(listenCtx, "LISTEN "+chatRelayChannel)
+	cancel()
+	if err != nil {
 		return false, err
 	}
 	h.listening.Store(true)
 	log.Info(ctx, "chat relay: listening", h.instanceID)
 
 	for {
-		n, err := conn.WaitForNotification(ctx)
-		if err != nil {
+		// Wait for a notification, but only for idleCheck. A wait that
+		// times out leaves the connection usable (pgx closes it only on
+		// other errors), so the loop can ping and then wait again.
+		waitCtx, cancel := context.WithTimeout(ctx, h.idleCheck)
+		n, err := conn.WaitForNotification(waitCtx)
+		cancel()
+		if n != nil && n.Channel == chatRelayChannel {
+			h.handleNotification(ctx, n.Payload)
+		}
+		if err == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		if !pgconn.Timeout(err) {
 			return true, err
 		}
-		if n.Channel == chatRelayChannel {
-			h.handleNotification(ctx, n.Payload)
+
+		// Nothing arrived for idleCheck. That is normal when chat is quiet,
+		// and also what a connection that died without a reset looks like,
+		// so ask Postgres. Notifications that arrive during the ping are
+		// kept by pgx and returned by the next wait.
+		pingCtx, cancel := context.WithTimeout(ctx, h.pingTimeout)
+		err = conn.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			return true, fmt.Errorf("health check failed: %w", err)
 		}
 	}
 }

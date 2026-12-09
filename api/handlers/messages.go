@@ -268,6 +268,9 @@ func hasFeature(values []string, want string) bool {
 }
 
 // newOutgoingMessage builds the "message" frame for a saved message.
+// created_at is always written in UTC, so the frame is the same whether it is
+// built from the value just saved (server-local time zone) or, on another
+// machine, from the row loaded back for the chat relay.
 func newOutgoingMessage(m types.Messages, replyTo *types.MessageReplyPreview) OutgoingMessage {
 	return OutgoingMessage{
 		Type:             FrameTypeMessage,
@@ -275,7 +278,7 @@ func newOutgoingMessage(m types.Messages, replyTo *types.MessageReplyPreview) Ou
 		ThreadID:         m.ThreadID,
 		UserID:           m.UserID,
 		Content:          m.Content,
-		CreatedAt:        m.CreatedAt.Format(wsTimeFormat),
+		CreatedAt:        m.CreatedAt.UTC().Format(wsTimeFormat),
 		ReplyToMessageID: m.ReplyToMessageID,
 		ReplyTo:          replyTo,
 		Reactions:        []types.MessageReactionResponse{},
