@@ -143,7 +143,7 @@ func EmitClient(ctx context.Context, name string, eventID string, occurredAt tim
 	if !IsKnownEvent(name) || !IsClientEmittable(name) {
 		return
 	}
-	e := newEvent(RequestContextFrom(ctx), name, SourceClient, props)
+	e := newEvent(RequestContextFrom(ctx), name, SourceClient, sanitizeClientProperties(props))
 	if eventID != "" {
 		e.EventID = eventID
 	}

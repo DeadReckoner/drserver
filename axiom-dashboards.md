@@ -1096,6 +1096,22 @@ but many occurrences, and counting the item collapses a month of effort into 1.
 | summarize count() by event.event_name, bin_auto(_time)
 ```
 
+### Milestone ratings
+
+Users rate each finished milestone 1–10 at the end of the feedback chat, before
+the next milestone is generated. Client-reported (`event.source == "client"`);
+the server drops any `rating` that is not a whole number from 1 to 10, so an
+event with no rating is still counted in `ratings` but not in the average.
+
+```
+['drserver']
+| where msg == "product_event"
+| where event.event_name == "milestone_rated"
+| summarize avg_rating = avg(toint(event.properties.rating)),
+            ratings = dcount(event.event_id)
+  by bin_auto(_time)
+```
+
 > ⚠️ **Completion *rate* is not yet computable, and this is the one number you
 > should not fake.** We emit `work_item_completed` with a correct
 > `occurrence_id`, but not yet `work_item_became_due` — so there is a numerator

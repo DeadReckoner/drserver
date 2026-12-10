@@ -1,5 +1,10 @@
 package analytics
 
+import (
+	"encoding/json"
+	"math"
+)
+
 // The event catalog. Every product event name the system may emit is declared
 // here, and anything not declared is rejected — by Emit on the server side and
 // by the /api/v1/events ingest endpoint on the client side.
@@ -34,6 +39,11 @@ const (
 	EventRoadmapGenerationSucceeded = "roadmap_generation_succeeded"
 	EventRoadmapGenerationFailed    = "roadmap_generation_failed"
 	EventRoadmapActivated           = "roadmap_activated"
+
+	// Milestone feedback. The user's own 1-10 rating of a finished milestone,
+	// asked at the end of the feedback chat. Only the client sees it, and it
+	// asserts no state change, so it is safe to accept from the app.
+	EventMilestoneRated = "milestone_rated"
 
 	// Goal discovery. Entirely client-driven — the server never sees the
 	// intermediate steps of the flow.
@@ -106,7 +116,7 @@ var knownEvents = func() map[string]struct{} {
 		EventGoalCreated, EventGoalActivated, EventGoalPaused,
 		EventGoalCompleted, EventGoalAbandoned, EventRoadmapGenerationStarted,
 		EventRoadmapGenerationSucceeded, EventRoadmapGenerationFailed,
-		EventRoadmapActivated,
+		EventRoadmapActivated, EventMilestoneRated,
 
 		EventGoalDiscoveryStarted, EventGoalDiscoverySubmitted,
 		EventGoalOptionsGenerated, EventGoalOptionSelected,
@@ -160,6 +170,8 @@ var clientEmittable = func() map[string]struct{} {
 		EventAppFirstOpen, EventAppSessionStarted, EventSignupStarted,
 		EventSignupFailed, EventLoginFailed, EventOnboardingStarted,
 		EventOnboardingStepComplete,
+
+		EventMilestoneRated,
 
 		EventGoalDiscoveryStarted, EventGoalDiscoverySubmitted,
 		EventGoalOptionsGenerated, EventGoalOptionSelected,
@@ -219,6 +231,7 @@ var allowedProperties = map[string]struct{}{
 	"source_screen": {},
 	"step":          {},
 	"step_index":    {},
+	"rating":        {}, // integer 1-10, enforced by sanitizeClientProperties
 
 	// Timing and counts. Numbers, never payloads.
 	"duration_ms":    {},
@@ -260,6 +273,57 @@ var allowedProperties = map[string]struct{}{
 func IsAllowedProperty(key string) bool {
 	_, ok := allowedProperties[key]
 	return ok
+}
+
+// Bounds for the milestone_rated `rating` property.
+const (
+	MinRating = 1
+	MaxRating = 10
+)
+
+// isValidRating reports whether v is a whole number in [MinRating, MaxRating].
+// JSON numbers decode as float64, so 9.0 is accepted and 9.5 is not.
+func isValidRating(v any) bool {
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case float32:
+		f = float64(n)
+	case int:
+		f = float64(n)
+	case int32:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return false
+		}
+		f = float64(i)
+	default:
+		return false
+	}
+	return f == math.Trunc(f) && f >= MinRating && f <= MaxRating
+}
+
+// sanitizeClientProperties drops client-supplied property values that are
+// well-formed keys but implausible values, so a bad client build cannot skew
+// an aggregate. It never mutates props; it returns a copy when it drops
+// anything.
+func sanitizeClientProperties(props map[string]any) map[string]any {
+	v, ok := props["rating"]
+	if !ok || isValidRating(v) {
+		return props
+	}
+	out := make(map[string]any, len(props))
+	for k, val := range props {
+		if k != "rating" {
+			out[k] = val
+		}
+	}
+	return out
 }
 
 // Item types for work_item_* events.

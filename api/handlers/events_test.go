@@ -191,3 +191,36 @@ func TestEventDedupe_ClaimIsIdempotentWithinWindow(t *testing.T) {
 		t.Error("a different id must still be claimable")
 	}
 }
+
+func TestIngest_AcceptsMilestoneRated(t *testing.T) {
+	body := []byte(`{"events":[
+		{"event_id":"r1","event_name":"milestone_rated","occurred_at":"2026-12-10T01:23:45.000Z",
+		 "properties":{"milestone_id":"ms-1","roadmap_id":"rm-1","rating":9}},
+		{"event_id":"r2","event_name":"milestone_rated",
+		 "properties":{"milestone_id":"ms-2","rating":42}}
+	]}`)
+	var req ingestRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	w, rec := postEvents(t, req)
+
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusAccepted)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("emitted %d events, want 2 (body: %s)", len(events), w.Body.String())
+	}
+	byID := map[string]analytics.Event{}
+	for _, e := range events {
+		byID[e.EventID] = e
+	}
+	if got := byID["r1"].Properties["rating"]; got != float64(9) {
+		t.Errorf("valid rating did not survive the filter: %#v", byID["r1"].Properties)
+	}
+	if _, ok := byID["r2"].Properties["rating"]; ok {
+		t.Errorf("out-of-range rating reached the sink: %#v", byID["r2"].Properties)
+	}
+}
