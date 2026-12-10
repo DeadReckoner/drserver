@@ -7,6 +7,7 @@ import (
 
 	"dr/server/api/utils"
 	"dr/server/database"
+	"dr/server/middleware"
 	"dr/server/notifications"
 	"dr/server/types"
 
@@ -48,6 +49,20 @@ func (h *NudgeHandler) NudgeRoadmap(c *gin.Context) {
 		}
 		utils.InternalErrorResponse(c, err)
 		return
+	}
+
+	// Anchor features stop when the owner's Pro lapses on a non-legacy
+	// roadmap (drserver#130). 409 rather than 402: the nudger is the Anchor.
+	if middleware.IsGatingEnabled() {
+		ok, err := database.RoadmapOwnerHasAnchorAccess(roadmapID)
+		if err != nil {
+			utils.InternalErrorResponse(c, err)
+			return
+		}
+		if !ok {
+			OwnerNotProResponse(c, "This roadmap's owner needs Pro for Anchor features.")
+			return
+		}
 	}
 
 	// Create the nudge (handles rate limiting internally)

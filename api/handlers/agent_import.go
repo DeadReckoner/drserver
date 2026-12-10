@@ -129,6 +129,15 @@ func (h *AgentHandler) ImportPlan(c *gin.Context) {
 		return
 	}
 
+	// Import is Pro (drserver#130). Checked before CheckAIGeneration so a
+	// free user never starts any AI processing or job.
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckPaidFeature(userID, types.FeaturePlanImport,
+			"Importing an existing plan is a Pro feature. Try it free for 14 days.")
+	}) {
+		return
+	}
+
 	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
 		return database.CheckAIGeneration(userID)
 	}) {

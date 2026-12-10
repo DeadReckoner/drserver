@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"dr/server/types"
+
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +18,7 @@ const (
 	testUserID      = "11111111-1111-1111-1111-111111111111"
 	testOrigTxnID   = "1000000099999999"
 	testEventID     = "test-event-id"
-	testProductID   = "dr_pro_monthly"
+	testProductID   = "com.deadreckoner.pro.monthly"
 	testSubAppleSrc = "apple"
 )
 
@@ -131,7 +133,9 @@ func TestApply_InitialPurchase_Trial(t *testing.T) {
 	staleTime := time.Now().Add(-1 * time.Hour)
 	expectPreflightRead(mock, staleTime)
 	mock.ExpectBegin()
-	mock.ExpectExec(`UPDATE "entitlements" SET`).
+	// A new trial clears trial_reminder_sent_at so it gets its own
+	// "trial ends in 2 days" push (drserver#130).
+	mock.ExpectExec(`UPDATE "entitlements" SET .*"trial_reminder_sent_at"=`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -197,6 +201,85 @@ func TestApply_Cancellation_KeepsAccessUntilPeriodEnd(t *testing.T) {
 	}
 	status, _ := Apply(db, evt)
 	assert.Equal(t, ApplyStatusApplied, status)
+}
+
+// entitlementsRowWithTrial is the pre-flight row of a subscription whose
+// free trial ends at trialEndsAt (nil for none) and that the user cancelled.
+func entitlementsRowWithTrial(updatedAt time.Time, trialEndsAt *time.Time) *sqlmock.Rows {
+	cancelledAt := updatedAt
+	return sqlmock.NewRows([]string{
+		"user_id", "plan", "source", "status",
+		"trial_ends_at", "cancelled_at", "updated_at",
+	}).AddRow(
+		testUserID, "paid", "apple", "cancelled",
+		trialEndsAt, cancelledAt, updatedAt,
+	)
+}
+
+// A trial that was cancelled and then turned back on must return to
+// "trialing": the trial reminder job only looks at trialing rows, so "active"
+// would mean the user is charged without the promised 2-day notice.
+func TestApply_Uncancellation_DuringTrial_BackToTrialing(t *testing.T) {
+	db, mock := newDB(t)
+	trialEnds := time.Now().Add(5 * 24 * time.Hour)
+	mock.ExpectQuery(`SELECT \* FROM "entitlements" WHERE user_id = \$1`).
+		WithArgs(testUserID, 1).
+		WillReturnRows(entitlementsRowWithTrial(time.Now().Add(-1*time.Hour), &trialEnds))
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE "entitlements" SET "cancelled_at"=\$1,"status"=\$2,"updated_at"=\$3 WHERE user_id = \$4`).
+		WithArgs(nil, "trialing", sqlmock.AnyArg(), testUserID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	status, err := Apply(db, Event{
+		ID:               testEventID,
+		Type:             EventTypeUncancellation,
+		AppUserID:        testUserID,
+		Store:            StoreAppStore,
+		PeriodType:       PeriodTypeTrial,
+		EventTimestampMs: time.Now().UnixMilli(),
+		EntitlementIDs:   []string{"pro"},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, ApplyStatusApplied, status)
+}
+
+func TestApply_Uncancellation_PaidPeriod_Active(t *testing.T) {
+	db, mock := newDB(t)
+	mock.ExpectQuery(`SELECT \* FROM "entitlements" WHERE user_id = \$1`).
+		WithArgs(testUserID, 1).
+		WillReturnRows(entitlementsRowWithTrial(time.Now().Add(-1*time.Hour), nil))
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE "entitlements" SET "cancelled_at"=\$1,"status"=\$2,"updated_at"=\$3 WHERE user_id = \$4`).
+		WithArgs(nil, "active", sqlmock.AnyArg(), testUserID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	status, err := Apply(db, Event{
+		ID:               testEventID,
+		Type:             EventTypeUncancellation,
+		AppUserID:        testUserID,
+		Store:            StoreAppStore,
+		PeriodType:       PeriodTypeNormal,
+		EventTimestampMs: time.Now().UnixMilli(),
+		EntitlementIDs:   []string{"pro"},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, ApplyStatusApplied, status)
+}
+
+func TestUncancelledStatus(t *testing.T) {
+	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	evt := Event{EventTimestampMs: at.UnixMilli()}
+	future := at.Add(48 * time.Hour)
+	past := at.Add(-time.Minute)
+
+	assert.Equal(t, "trialing", uncancelledStatus(types.Entitlement{TrialEndsAt: &future}, evt),
+		"trial still running")
+	assert.Equal(t, "active", uncancelledStatus(types.Entitlement{TrialEndsAt: &past}, evt),
+		"a trial end already behind the event is not a trial any more")
+	assert.Equal(t, "active", uncancelledStatus(types.Entitlement{}, evt),
+		"no trial on record")
 }
 
 func TestApply_Expiration_DowngradesToFree(t *testing.T) {

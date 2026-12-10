@@ -120,6 +120,10 @@ func CreateRoadmap(c *gin.Context, rm types.Roadmap) (types.Roadmap, error) {
 	// Set user IDs for all nested entities
 	rm.UserID = userIDStr
 
+	// legacy_free is server-owned (set only by the drserver#130 migration);
+	// never accept it from a client body.
+	rm.LegacyFree = false
+
 	// Set user IDs for milestones and tasks within phases
 	for i := range rm.Phases {
 		for j := range rm.Phases[i].Milestones {

@@ -24,7 +24,7 @@ import (
 //
 //	INITIAL_PURCHASE        -> plan=paid, status=trialing|active, set period + product
 //	RENEWAL                 -> bump period dates; status may flip trialing->active if IsTrialConversion
-//	UNCANCELLATION          -> clear cancelled_at, status=active
+//	UNCANCELLATION          -> clear cancelled_at, status=active (trialing while the trial is still running)
 //	PRODUCT_CHANGE          -> swap product_id, update period_end
 //	CANCELLATION            -> mark cancelled_at, status=cancelled; access stays paid until period_end
 //	EXPIRATION              -> plan=free, status=expired, clear paid fields
@@ -76,7 +76,7 @@ func Apply(tx *gorm.DB, evt Event) (string, error) {
 	case EventTypeRenewal, EventTypeProductChange:
 		return applyRenewalOrProductChange(tx, userID, source, evt)
 	case EventTypeUncancellation:
-		return applyUncancellation(tx, userID)
+		return applyUncancellation(tx, userID, ent, evt)
 	case EventTypeCancellation:
 		return applyCancellation(tx, userID, evt)
 	case EventTypeExpiration:
@@ -159,6 +159,10 @@ func applyInitialPurchase(tx *gorm.DB, userID, source string, evt Event) (string
 		"provider_customer_id":     nullableString(evt.AppUserID),
 		"provider_subscription_id": nullableString(evt.OriginalTransactionID),
 	}
+	// A new trial gets its own "trial ends in 2 days" reminder (drserver#130).
+	if evt.PeriodType == PeriodTypeTrial {
+		updates["trial_reminder_sent_at"] = nil
+	}
 	return applyUpdates(tx, userID, updates)
 }
 
@@ -187,12 +191,30 @@ func applyRenewalOrProductChange(tx *gorm.DB, userID, source string, evt Event) 
 	return applyUpdates(tx, userID, updates)
 }
 
-func applyUncancellation(tx *gorm.DB, userID string) (string, error) {
+func applyUncancellation(tx *gorm.DB, userID string, ent types.Entitlement, evt Event) (string, error) {
 	updates := map[string]interface{}{
-		"status":       "active",
+		"status":       uncancelledStatus(ent, evt),
 		"cancelled_at": nil,
 	}
 	return applyUpdates(tx, userID, updates)
+}
+
+// uncancelledStatus is the status a subscription returns to when auto-renew is
+// turned back on. A trial that was cancelled and then re-enabled is still a
+// trial: it goes back to "trialing" so the "trial ends in 2 days" reminder
+// (drserver#130), which only looks at trialing rows, still reaches the user
+// before the first charge. CANCELLATION leaves trial_ends_at in place, and it
+// is cleared when the trial converts or the subscription ends, so a
+// trial_ends_at after the event means the trial is still running.
+func uncancelledStatus(ent types.Entitlement, evt Event) string {
+	at := time.Now()
+	if evt.EventTimestampMs > 0 {
+		at = time.UnixMilli(evt.EventTimestampMs)
+	}
+	if ent.TrialEndsAt != nil && ent.TrialEndsAt.After(at) {
+		return "trialing"
+	}
+	return "active"
 }
 
 func applyCancellation(tx *gorm.DB, userID string, evt Event) (string, error) {
