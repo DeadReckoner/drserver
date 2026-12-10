@@ -6,16 +6,15 @@
 # (Merging to main deploys to production; see ci.yml.)
 #
 # What starts it
-#   - A new ticket opened by someone with write access to this repository.
-#   - The `claude` label being added to an existing ticket (use this for
-#     tickets that were opened before this workflow existed, or to try again).
-#   Add the `no-claude` label when creating a ticket to keep Claude off it.
+#   Only the `claude` label. Add it to a ticket when you want Claude to work
+#   on it, either while creating the ticket or later. A ticket without the
+#   label is left alone, so the team decides which tickets Claude works on
+#   and in which order.
 #
-#   A new ticket needs no label: opening it is enough. Adding `claude` to a
-#   ticket that already has an open pull request from Claude does nothing
-#   (the workflow says so in a comment), so a ticket is never built twice by
-#   accident. To have Claude start over, close that pull request, then remove
-#   the label and add it again.
+#   Adding the label to a ticket that already has an open pull request from
+#   Claude does nothing (the workflow says so in a comment), so a ticket is
+#   never built twice by accident. To have Claude start over, close that pull
+#   request, then remove the label and add it again.
 #
 # Who can start it
 #   Only people with write access. This repository is public, so anyone can
@@ -33,9 +32,11 @@
 #   A ticket lives in one repository, so only this repository's worker sees
 #   it. When Claude finds that a ticket needs a change in DeadReckoner/drmobile
 #   as well (or instead), it writes that part up and the last step files it
-#   there as a new ticket, labelled `claude-routed`, where that
-#   repository's worker picks it up. A `claude-routed` ticket is never
-#   forwarded again, so work cannot bounce between the two.
+#   there as a new ticket, labelled `claude-routed` and `claude`. The
+#   `claude` label is what starts that repository's worker: the other half of
+#   a ticket the team already chose is built without a second decision. A
+#   `claude-routed` ticket is never forwarded again, so work cannot bounce
+#   between the two.
 #
 #   Filing needs the TICKET_ROUTER_TOKEN secret: a fine-grained token with
 #   Issues read and write on both repositories. It is used only by that
@@ -52,7 +53,7 @@ name: Claude ticket worker
 
 on:
   issues:
-    types: [opened, labeled]
+    types: [labeled]
 
 # One run per ticket at a time. A second trigger for the same ticket waits.
 concurrency:
@@ -64,13 +65,9 @@ permissions: {}
 jobs:
   work:
     name: Work on ticket
-    # A ticket opened with the `claude` label already on it fires both events;
-    # the `labeled` one handles it, so `opened` steps aside.
-    if: >-
-      (github.event.action == 'opened'
-        && !contains(github.event.issue.labels.*.name, 'claude')
-        && !contains(github.event.issue.labels.*.name, 'no-claude'))
-      || (github.event.action == 'labeled' && github.event.label.name == 'claude')
+    # Only the `claude` label starts a run. A ticket created with the label
+    # already on it also gets a `labeled` event, so it is covered.
+    if: github.event.action == 'labeled' && github.event.label.name == 'claude'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -106,14 +103,12 @@ jobs:
               ;;
           esac
 
-          # Opening a ticket already starts Claude. If someone then adds the
-          # `claude` label, that second run waits for the first (see
-          # `concurrency` above) and would do the whole ticket again: a
-          # second pull request and a second hand-off ticket. So when the
-          # label is added, look for an open pull request Claude already
-          # made for this ticket (its branches are claude/issue-<number>-...)
-          # and step aside if there is one. If the lookup itself fails, carry
-          # on as before rather than block a retry.
+          # Adding the label again while Claude's pull request for the ticket
+          # is still open would do the whole ticket a second time: a second
+          # pull request and a second hand-off ticket. So look for an open
+          # pull request Claude already made for this ticket (its branches
+          # are claude/issue-<number>-...) and step aside if there is one.
+          # If the lookup itself fails, carry on rather than block a retry.
           if [ "$EVENT_ACTION" = "labeled" ]; then
             existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 \
               --json number,headRefName \
@@ -122,7 +117,7 @@ jobs:
             if [ -n "$existing" ]; then
               echo "allowed=false" >> "$GITHUB_OUTPUT"
               echo "::notice::Ticket #${ISSUE} already has open pull request #${existing} from Claude; not working on it again."
-              gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "Claude already opened #${existing} for this ticket, so adding the \`claude\` label did not start it again. A new ticket is picked up on its own; the label is only for old tickets and for trying again. To have Claude start over, close #${existing}, then remove the label and add it again." || true
+              gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "Claude already opened #${existing} for this ticket, so adding the \`claude\` label did not start it again. To have Claude start over, close #${existing}, then remove the label and add it again." || true
               exit 0
             fi
           fi
@@ -342,7 +337,7 @@ jobs:
           fi
 
           if ! new_url=$(GH_TOKEN="$ROUTER_TOKEN" gh api --method POST "repos/${OTHER_REPO}/issues" \
-              -f title="$title" -F body=@"$body_file" -f 'labels[]=claude-routed' --jq '.html_url'); then
+              -f title="$title" -F body=@"$body_file" -f 'labels[]=claude-routed' -f 'labels[]=claude' --jq '.html_url'); then
             keep_on_this_ticket "GitHub refused the request. The TICKET_ROUTER_TOKEN secret may have expired or lost access."
             exit 1
           fi
