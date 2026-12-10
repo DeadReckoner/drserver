@@ -6,10 +6,16 @@
 # (Merging to main deploys to production; see ci.yml.)
 #
 # What starts it
-#   - A new ticket opened by someone with write access to this repository.
-#   - The `claude` label being added to an existing ticket (use this for
-#     tickets that were opened before this workflow existed, or to try again).
-#   Add the `no-claude` label when creating a ticket to keep Claude off it.
+#   Only the `claude` label. Add it to a ticket when you want Claude to work
+#   on it, either while creating the ticket or later. A ticket without the
+#   label is left alone, so the team decides which tickets Claude works on
+#   and in which order.
+#
+#   Adding the label does nothing, apart from a comment that says so, when
+#   the ticket is closed or already has an open pull request from Claude. That
+#   keeps a ticket from getting a second pull request or a second hand-off by
+#   accident. To have Claude start over, reopen the ticket or close that pull
+#   request, then remove the label and add it again.
 #
 # Who can start it
 #   Only people with write access. This repository is public, so anyone can
@@ -27,9 +33,11 @@
 #   A ticket lives in one repository, so only this repository's worker sees
 #   it. When Claude finds that a ticket needs a change in DeadReckoner/drmobile
 #   as well (or instead), it writes that part up and the last step files it
-#   there as a new ticket, labelled `claude-routed`, where that
-#   repository's worker picks it up. A `claude-routed` ticket is never
-#   forwarded again, so work cannot bounce between the two.
+#   there as a new ticket, labelled `claude-routed` and `claude`. The
+#   `claude` label is what starts that repository's worker: the other half of
+#   a ticket the team already chose is built without a second decision. A
+#   `claude-routed` ticket is never forwarded again, so work cannot bounce
+#   between the two.
 #
 #   Filing needs the TICKET_ROUTER_TOKEN secret: a fine-grained token with
 #   Issues read and write on both repositories. It is used only by that
@@ -46,7 +54,7 @@ name: Claude ticket worker
 
 on:
   issues:
-    types: [opened, labeled]
+    types: [labeled]
 
 # One run per ticket at a time. A second trigger for the same ticket waits.
 concurrency:
@@ -58,13 +66,9 @@ permissions: {}
 jobs:
   work:
     name: Work on ticket
-    # A ticket opened with the `claude` label already on it fires both events;
-    # the `labeled` one handles it, so `opened` steps aside.
-    if: >-
-      (github.event.action == 'opened'
-        && !contains(github.event.issue.labels.*.name, 'claude')
-        && !contains(github.event.issue.labels.*.name, 'no-claude'))
-      || (github.event.action == 'labeled' && github.event.label.name == 'claude')
+    # Only the `claude` label starts a run. A ticket created with the label
+    # already on it also gets a `labeled` event, so it is covered.
+    if: github.event.action == 'labeled' && github.event.label.name == 'claude'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -87,17 +91,52 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
+          ISSUE: ${{ github.event.issue.number }}
         run: |
           permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo none)
           case "$permission" in
-            admin|write)
-              echo "allowed=true" >> "$GITHUB_OUTPUT"
-              ;;
+            admin|write) ;;
             *)
               echo "allowed=false" >> "$GITHUB_OUTPUT"
               echo "::notice::${ACTOR} does not have write access (${permission}); Claude will not work on this ticket."
+              exit 0
               ;;
           esac
+
+          # Two cases where the label must not start the work again. Both are
+          # read live, not from the event, because this run may have waited
+          # for an earlier run on the same ticket (see `concurrency` above).
+          # If a lookup fails, carry on rather than block the ticket.
+          skip() {
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$1"
+            gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$2" || true
+            exit 0
+          }
+
+          # 1. The ticket is closed, for example because an earlier run moved
+          #    it to the other service. Working on it again would file a
+          #    second hand-off ticket there.
+          state=$(gh issue view "$ISSUE" --repo "$GITHUB_REPOSITORY" --json state --jq '.state' 2>/dev/null || true)
+          if [ "$state" = "CLOSED" ]; then
+            skip "Ticket #${ISSUE} is closed; not working on it." \
+              "This ticket is closed, so adding the \`claude\` label did not start Claude. To have Claude work on it, reopen the ticket, then remove the label and add it again."
+          fi
+
+          # 2. Claude's pull request for this ticket is still open. Its
+          #    branches are claude/issue-<number>-... in this repository. A
+          #    pull request from a fork does not count: anyone can open one
+          #    with a branch of that name, and that must not block a ticket.
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 \
+            --json number,headRefName,isCrossRepository \
+            --jq "[.[] | select((.isCrossRepository | not) and (.headRefName | startswith(\"claude/issue-${ISSUE}-\"))) | .number] | first // empty" \
+            2>/dev/null || true)
+          if [ -n "$existing" ]; then
+            skip "Ticket #${ISSUE} already has open pull request #${existing} from Claude; not working on it again." \
+              "Claude already opened #${existing} for this ticket, so adding the \`claude\` label did not start it again. To have Claude start over, close #${existing}, then remove the label and add it again."
+          fi
+
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.gate.outputs.allowed == 'true'
@@ -312,7 +351,7 @@ jobs:
           fi
 
           if ! new_url=$(GH_TOKEN="$ROUTER_TOKEN" gh api --method POST "repos/${OTHER_REPO}/issues" \
-              -f title="$title" -F body=@"$body_file" -f 'labels[]=claude-routed' --jq '.html_url'); then
+              -f title="$title" -F body=@"$body_file" -f 'labels[]=claude-routed' -f 'labels[]=claude' --jq '.html_url'); then
             keep_on_this_ticket "GitHub refused the request. The TICKET_ROUTER_TOKEN secret may have expired or lost access."
             exit 1
           fi
