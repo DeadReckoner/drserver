@@ -11,6 +11,12 @@
 #     tickets that were opened before this workflow existed, or to try again).
 #   Add the `no-claude` label when creating a ticket to keep Claude off it.
 #
+#   A new ticket needs no label: opening it is enough. Adding `claude` to a
+#   ticket that already has an open pull request from Claude does nothing
+#   (the workflow says so in a comment), so a ticket is never built twice by
+#   accident. To have Claude start over, close that pull request, then remove
+#   the label and add it again.
+#
 # Who can start it
 #   Only people with write access. This repository is public, so anyone can
 #   open an issue; issues from outside the team are ignored here, and the
@@ -87,17 +93,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
+          ISSUE: ${{ github.event.issue.number }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
           permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo none)
           case "$permission" in
-            admin|write)
-              echo "allowed=true" >> "$GITHUB_OUTPUT"
-              ;;
+            admin|write) ;;
             *)
               echo "allowed=false" >> "$GITHUB_OUTPUT"
               echo "::notice::${ACTOR} does not have write access (${permission}); Claude will not work on this ticket."
+              exit 0
               ;;
           esac
+
+          # Opening a ticket already starts Claude. If someone then adds the
+          # `claude` label, that second run waits for the first (see
+          # `concurrency` above) and would do the whole ticket again: a
+          # second pull request and a second hand-off ticket. So when the
+          # label is added, look for an open pull request Claude already
+          # made for this ticket (its branches are claude/issue-<number>-...)
+          # and step aside if there is one. If the lookup itself fails, carry
+          # on as before rather than block a retry.
+          if [ "$EVENT_ACTION" = "labeled" ]; then
+            existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 \
+              --json number,headRefName \
+              --jq "[.[] | select(.headRefName | startswith(\"claude/issue-${ISSUE}-\")) | .number] | first // empty" \
+              2>/dev/null || true)
+            if [ -n "$existing" ]; then
+              echo "allowed=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Ticket #${ISSUE} already has open pull request #${existing} from Claude; not working on it again."
+              gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "Claude already opened #${existing} for this ticket, so adding the \`claude\` label did not start it again. A new ticket is picked up on its own; the label is only for old tickets and for trying again. To have Claude start over, close #${existing}, then remove the label and add it again." || true
+              exit 0
+            fi
+          fi
+
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.gate.outputs.allowed == 'true'
