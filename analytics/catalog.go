@@ -34,6 +34,7 @@ const (
 	EventRoadmapGenerationSucceeded = "roadmap_generation_succeeded"
 	EventRoadmapGenerationFailed    = "roadmap_generation_failed"
 	EventRoadmapActivated           = "roadmap_activated"
+	EventMilestoneRated             = "milestone_rated"
 
 	// Goal discovery. Entirely client-driven — the server never sees the
 	// intermediate steps of the flow.
@@ -106,7 +107,7 @@ var knownEvents = func() map[string]struct{} {
 		EventGoalCreated, EventGoalActivated, EventGoalPaused,
 		EventGoalCompleted, EventGoalAbandoned, EventRoadmapGenerationStarted,
 		EventRoadmapGenerationSucceeded, EventRoadmapGenerationFailed,
-		EventRoadmapActivated,
+		EventRoadmapActivated, EventMilestoneRated,
 
 		EventGoalDiscoveryStarted, EventGoalDiscoverySubmitted,
 		EventGoalOptionsGenerated, EventGoalOptionSelected,
@@ -227,6 +228,7 @@ var allowedProperties = map[string]struct{}{
 	"count":          {},
 	"days_since_due": {},
 	"recovery_hours": {},
+	"rating":         {}, // 1-10 milestone rating from the review chat
 	"scheduled_date": {},
 	"completed_date": {},
 

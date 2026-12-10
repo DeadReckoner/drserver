@@ -1051,6 +1051,32 @@ Same shape, swapping the second event and the window:
 | summarize users = count() by cohort, week
 ```
 
+### Milestone ratings
+
+`milestone_rated` is emitted once per next-milestone request that carries a
+1 to 10 `rating` from the review chat (older app versions send none). A retry
+after a failed request can emit a second event for the same milestone, so
+count by `milestone_id` when exact per-milestone numbers matter.
+
+```
+['drserver']
+| where msg == "product_event"
+| where event.event_name == "milestone_rated"
+| summarize
+    avg_rating = avg(toint(event.properties.rating)),
+    ratings = dcount(event.event_id)
+  by bin_auto(_time)
+```
+
+Distribution:
+
+```
+['drserver']
+| where msg == "product_event"
+| where event.event_name == "milestone_rated"
+| summarize ratings = dcount(event.event_id) by rating = tostring(event.properties.rating)
+```
+
 ---
 
 ## 5. Execution and Accountability

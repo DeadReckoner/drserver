@@ -229,3 +229,25 @@ func TestCatalog_ClientEmittableIsSubsetOfKnown(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalog_MilestoneRatedIsServerOnlyWithRatingProperty(t *testing.T) {
+	if !IsKnownEvent(EventMilestoneRated) {
+		t.Fatalf("%q missing from the catalog", EventMilestoneRated)
+	}
+	if IsClientEmittable(EventMilestoneRated) {
+		t.Errorf("%q is server-emitted and must not be client-emittable", EventMilestoneRated)
+	}
+	if !IsAllowedProperty("rating") {
+		t.Errorf("rating property is not allowlisted")
+	}
+
+	sink := withCapture(t)
+	Emit(context.Background(), EventMilestoneRated, Props("milestone_id", "ms-1", "rating", 8))
+	events := sink.all()
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	if events[0].Properties["rating"] != 8 {
+		t.Errorf("rating = %v, want 8", events[0].Properties["rating"])
+	}
+}

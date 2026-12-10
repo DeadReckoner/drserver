@@ -609,8 +609,19 @@ func (h *AgentHandler) AgentGenerateNextMilestoneAsync(c *gin.Context) {
 		return
 	}
 
+	// Counted only once the job exists, so a rejected request or a plan-limit
+	// block never records a rating. Older app versions omit the field.
+	if req.Review.Rating != nil {
+		analytics.Emit(ctx, analytics.EventMilestoneRated, analytics.Props(
+			"milestone_id", milestoneID,
+			"roadmap_id", milestone.RoadmapID,
+			"job_id", job.JobID,
+			"rating", *req.Review.Rating,
+		))
+	}
+
 	bgCtx := middleware.DetachRequestContext(c.Request.Context(), job.JobID)
-	go processNextMilestoneGeneration(bgCtx, h.provider, job.JobID, milestoneID, userID, req)
+	go runNextMilestoneGeneration(bgCtx, h.provider, job.JobID, milestoneID, userID, req)
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"status":       job.Status,
@@ -621,6 +632,11 @@ func (h *AgentHandler) AgentGenerateNextMilestoneAsync(c *gin.Context) {
 		"ws_url":       fmt.Sprintf("ws/agent/%s", job.JobID),
 	})
 }
+
+// runNextMilestoneGeneration is the job body AgentGenerateNextMilestoneAsync
+// spawns. A variable only so handler tests can swap it out and keep the
+// background goroutine from touching the shared test database.
+var runNextMilestoneGeneration = processNextMilestoneGeneration
 
 // processNextMilestoneGeneration runs the two-step AI flow (adjustments +
 // tasks) for the "generate next milestone" endpoint, broadcasting progress

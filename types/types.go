@@ -798,16 +798,19 @@ type PlanImportNotes struct {
 }
 
 // MilestoneReviewAnswers captures the user's answers to the 7 hardcoded review
-// questions shown in the mobile UI when completing a milestone. All fields are
-// free-form strings; empty strings are allowed (user skipped that question).
+// questions shown in the mobile UI when completing a milestone. The text
+// fields are free-form strings; empty strings are allowed (user skipped that
+// question). Rating is optional so older app versions that never send it are
+// distinguishable from a real value.
 type MilestoneReviewAnswers struct {
-	CompletionStatus string `json:"completionStatus"` // Q1: did they complete everything / check off what was needed
-	WhatWorked       string `json:"whatWorked"`       // Q2: what felt smooth/effective/motivating
-	WhatDidntWork    string `json:"whatDidntWork"`    // Q3: what felt confusing/difficult/unnecessary
-	Obstacles        string `json:"obstacles"`        // Q4: practical or personal obstacles
-	PaceFeedback     string `json:"paceFeedback"`     // Q5: workload and pace feedback
-	ClarityFeedback  string `json:"clarityFeedback"`  // Q6: were the instructions clear
-	GoingForward     string `json:"goingForward"`     // Q7: preferences for next milestone + life changes
+	CompletionStatus string `json:"completionStatus"`                                  // Q1: did they complete everything / check off what was needed
+	WhatWorked       string `json:"whatWorked"`                                        // Q2: what felt smooth/effective/motivating
+	WhatDidntWork    string `json:"whatDidntWork"`                                     // Q3: what felt confusing/difficult/unnecessary
+	Obstacles        string `json:"obstacles"`                                         // Q4: practical or personal obstacles
+	PaceFeedback     string `json:"paceFeedback"`                                      // Q5: workload and pace feedback
+	ClarityFeedback  string `json:"clarityFeedback"`                                   // Q6: were the instructions clear
+	GoingForward     string `json:"goingForward"`                                      // Q7: preferences for next milestone + life changes
+	Rating           *int   `json:"rating,omitempty" binding:"omitempty,min=1,max=10"` // Q8: overall rating, 1 to 10
 }
 
 // GenerateNextMilestoneRequest is the request body for the async next-milestone
