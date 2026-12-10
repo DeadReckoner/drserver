@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -226,6 +227,61 @@ func TestCatalog_ClientEmittableIsSubsetOfKnown(t *testing.T) {
 		if !IsKnownEvent(name) {
 			t.Errorf("%q is client-emittable but not in the catalog; the ingest "+
 				"endpoint would accept an event nothing else recognizes", name)
+		}
+	}
+}
+
+func TestEmitClient_AcceptsMilestoneRated(t *testing.T) {
+	sink := withCapture(t)
+
+	EmitClient(context.Background(), EventMilestoneRated, "evt-r", time.Time{}, map[string]any{
+		"milestone_id": "ms-1",
+		"roadmap_id":   "rm-1",
+		"rating":       float64(9), // JSON numbers decode as float64
+	})
+
+	events := sink.all()
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	props := events[0].Properties
+	if props["rating"] != float64(9) || props["milestone_id"] != "ms-1" || props["roadmap_id"] != "rm-1" {
+		t.Errorf("properties not carried: %+v", props)
+	}
+}
+
+func TestEmitClient_DropsInvalidRating(t *testing.T) {
+	for _, bad := range []any{float64(0), float64(11), 9.5, "9", -1, nil, true} {
+		sink := withCapture(t)
+		props := map[string]any{"milestone_id": "ms-1", "rating": bad}
+
+		EmitClient(context.Background(), EventMilestoneRated, "evt", time.Time{}, props)
+
+		events := sink.all()
+		if len(events) != 1 {
+			t.Fatalf("rating %#v: got %d events, want 1 (event kept, value dropped)", bad, len(events))
+		}
+		if _, ok := events[0].Properties["rating"]; ok {
+			t.Errorf("rating %#v reached the sink; it would skew the average", bad)
+		}
+		if events[0].Properties["milestone_id"] != "ms-1" {
+			t.Errorf("rating %#v: other properties lost: %+v", bad, events[0].Properties)
+		}
+		if _, ok := props["rating"]; !ok {
+			t.Errorf("rating %#v: caller's map was mutated", bad)
+		}
+	}
+}
+
+func TestIsValidRating_Bounds(t *testing.T) {
+	for _, ok := range []any{1, 10, float64(1), float64(10), int64(5), json.Number("7")} {
+		if !isValidRating(ok) {
+			t.Errorf("isValidRating(%#v) = false, want true", ok)
+		}
+	}
+	for _, bad := range []any{0, 11, 1.5, json.Number("7.5"), "5"} {
+		if isValidRating(bad) {
+			t.Errorf("isValidRating(%#v) = true, want false", bad)
 		}
 	}
 }
