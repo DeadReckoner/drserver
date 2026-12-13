@@ -22,6 +22,11 @@ type Entitlement struct {
 	TrialEndsAt        *time.Time `gorm:"column:trial_ends_at" json:"trial_ends_at,omitempty"`
 	CancelledAt        *time.Time `gorm:"column:cancelled_at" json:"cancelled_at,omitempty"`
 
+	// TrialReminderSentAt records when the "trial ends in 2 days" push went
+	// out, so the hourly job sends it once per trial. Cleared when a new
+	// trial starts (INITIAL_PURCHASE with period_type=TRIAL).
+	TrialReminderSentAt *time.Time `gorm:"column:trial_reminder_sent_at" json:"-"`
+
 	// Provider linkage. Internal only - never returned in API responses.
 	ProviderCustomerID     *string `gorm:"column:provider_customer_id" json:"-"`
 	ProviderSubscriptionID *string `gorm:"column:provider_subscription_id" json:"-"`

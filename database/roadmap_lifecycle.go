@@ -168,6 +168,9 @@ func RestartRoadmap(c *gin.Context, roadmapID string) (types.Roadmap, error) {
 		"completed":  false,
 		"start_date": startDate,
 		"paused_at":  nil,
+		// A restart is a new run, so the post-release Pro rules apply to it
+		// (drserver#130).
+		"legacy_free": false,
 	}).Error; err != nil {
 		tx.Rollback()
 		return types.Roadmap{}, err

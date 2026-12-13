@@ -10,6 +10,7 @@
 //	DeliverDueDigests           -> deliver_digests.go         (Step 10)
 //	DeliverAnchorBatches        -> deliver_anchor_batches.go  (Step 10)
 //	CleanupDeliveryLog          -> cleanup.go                 (Step 12)
+//	ScanTrialEndingReminders    -> trial_ending.go            (drserver#130)
 //
 // Each function takes the *gorm.DB and returns a `func()` that cron can
 // register. The closure captures the DB so jobs don't read a package

@@ -229,6 +229,12 @@ type Roadmap struct {
 	AnchorID          *string    `gorm:"type:uuid;column:anchor_id" json:"anchor_id,omitempty"`
 	CurrentSkillLevel string     `gorm:"column:current_skill_level" json:"current_skill_level,omitempty"`
 
+	// LegacyFree marks roadmaps that were started (or anchored) before the
+	// Pro trial release. They finish under the old free rules, including
+	// their Anchor. Set only by the 20261205000000 migration; never set to
+	// true by the app, and cleared by RestartRoadmap (a restart is a new run).
+	LegacyFree bool `gorm:"column:legacy_free;default:false;not null" json:"legacy_free"`
+
 	// Async generation tracking
 	JobID            *string `gorm:"type:uuid;column:job_id" json:"job_id,omitempty"`
 	GenerationStatus string  `gorm:"type:generation_status;column:generation_status;default:'pending'" json:"generation_status"`

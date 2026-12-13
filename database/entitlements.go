@@ -13,7 +13,9 @@ import (
 // Step 2 enforcement (and the /billing/status endpoint today) need to make
 // gating decisions in a single read pass.
 type UserPlanContext struct {
-	Entitlement        *types.Entitlement
+	Entitlement *types.Entitlement
+	// ActiveRoadmapCount counts non-archived SELF-BUILT (custom_made)
+	// roadmaps only; AI roadmaps don't count toward the free cap.
 	ActiveRoadmapCount int
 	ActiveHabitCount   int
 }
@@ -114,9 +116,11 @@ func GetUserPlanContext(userID string) (*UserPlanContext, error) {
 		ent.AIGenerationsPeriodStart = now
 	}
 
+	// Only self-built roadmaps count toward the free cap (drserver#130). AI
+	// roadmaps are gated when they are started instead (CheckRunAIRoadmap).
 	var roadmapCount, habitCount int64
 	if err := db.Model(&types.Roadmap{}).
-		Where("user_id = ? AND archived = ?", userID, false).
+		Where("user_id = ? AND archived = ? AND type = ?", userID, false, string(types.RoadmapTypeCustomMade)).
 		Count(&roadmapCount).Error; err != nil {
 		return nil, err
 	}
@@ -158,4 +162,51 @@ func shouldResetAIPeriod(periodStart, now time.Time) bool {
 	ps := periodStart.UTC()
 	n := now.UTC()
 	return ps.Year() != n.Year() || ps.YearDay() != n.YearDay()
+}
+
+// trialReminderWindow is how far ahead of trial_ends_at the "trial ends in 2
+// days" reminder goes out (drserver#130).
+const trialReminderWindow = 48 * time.Hour
+
+// TrialReminderCandidate is one trialing user whose trial ends within the
+// reminder window and who hasn't been reminded yet.
+type TrialReminderCandidate struct {
+	UserID      string    `gorm:"column:user_id"`
+	TrialEndsAt time.Time `gorm:"column:trial_ends_at"`
+}
+
+// trialReminderDueSQL selects trials that will convert to a paid charge
+// within the window and haven't had a reminder. Cancelled trials (cancelled_at
+// set, or status no longer trialing) are excluded: no charge is coming.
+const trialReminderDueSQL = `status = 'trialing'
+	AND cancelled_at IS NULL
+	AND trial_ends_at > ?
+	AND trial_ends_at <= ?
+	AND trial_reminder_sent_at IS NULL`
+
+// ListTrialReminderCandidates returns the users due a trial-ending reminder
+// as of now.
+func ListTrialReminderCandidates(now time.Time) ([]TrialReminderCandidate, error) {
+	var out []TrialReminderCandidate
+	err := db.Model(&types.Entitlement{}).
+		Select("user_id, trial_ends_at").
+		Where(trialReminderDueSQL, now, now.Add(trialReminderWindow)).
+		Order("trial_ends_at ASC").
+		Scan(&out).Error
+	return out, err
+}
+
+// ClaimTrialReminder atomically marks the reminder as sent for one user,
+// re-checking the candidate conditions so a cancellation or a concurrent run
+// between list and send can't produce a second (or wrong) push. Returns true
+// only for the caller that flipped the row.
+func ClaimTrialReminder(userID string, now time.Time) (bool, error) {
+	res := db.Model(&types.Entitlement{}).
+		Where("user_id = ?", userID).
+		Where(trialReminderDueSQL, now, now.Add(trialReminderWindow)).
+		Update("trial_reminder_sent_at", now)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
 }

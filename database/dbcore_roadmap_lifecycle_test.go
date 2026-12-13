@@ -345,9 +345,10 @@ func TestRestartRoadmap_ResetsStateAndRecalculatesDates(t *testing.T) {
 	dbcoreExpectUserTimezone(mock)
 
 	mock.ExpectBegin()
-	// Roadmap reset (map keys sorted: completed, paused_at, start_date).
-	mock.ExpectExec(`UPDATE "roadmaps" SET "completed"=\$1,"paused_at"=\$2,"start_date"=\$3 WHERE roadmap_id = \$4`).
-		WithArgs(false, nil, today, dbcoreRoadmapID).
+	// Roadmap reset (map keys sorted: completed, legacy_free, paused_at,
+	// start_date). legacy_free=false: a restart is a new run (drserver#130).
+	mock.ExpectExec(`UPDATE "roadmaps" SET "completed"=\$1,"legacy_free"=\$2,"paused_at"=\$3,"start_date"=\$4 WHERE roadmap_id = \$5`).
+		WithArgs(false, false, nil, today, dbcoreRoadmapID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	// Milestone/task completion + status resets.
 	mock.ExpectExec(`UPDATE "milestones" SET "reached"=\$1,"status"=\$2 WHERE roadmap_id = \$3`).

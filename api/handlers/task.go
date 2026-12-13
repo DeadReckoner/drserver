@@ -39,6 +39,13 @@ func (h *TaskHandler) CreateTask(c *gin.Context) {
 		return
 	}
 
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForMilestone(userID, newTask.MilestoneID, false)
+	}) {
+		return
+	}
+
 	createdTask, err := h.service.Create(c, newTask)
 	if err != nil {
 		utils.InternalErrorResponse(c, err)
@@ -94,6 +101,10 @@ func (h *TaskHandler) UpdateTask(c *gin.Context) {
 	var updatedTask types.Task
 
 	if !utils.BindJSONOrAbort(c, &updatedTask) {
+		return
+	}
+
+	if !enforceAIRoadmapTaskGate(c, taskID) {
 		return
 	}
 
@@ -158,6 +169,10 @@ func (h *TaskHandler) DeleteTask(c *gin.Context) {
 	ctx := c.Request.Context()
 	taskID := c.Param("taskid")
 
+	if !enforceAIRoadmapTaskGate(c, taskID) {
+		return
+	}
+
 	err := h.service.Delete(c, taskID)
 	if err != nil {
 		utils.InternalErrorResponse(c, err)
@@ -174,6 +189,10 @@ func (h *TaskHandler) CreateStep(c *gin.Context) {
 	var newStep types.Step
 
 	if !utils.BindJSONOrAbort(c, &newStep) {
+		return
+	}
+
+	if !enforceAIRoadmapTaskGate(c, taskID) {
 		return
 	}
 
@@ -194,6 +213,10 @@ func (h *TaskHandler) UpdateStep(c *gin.Context) {
 	var updatedStep types.Step
 
 	if !utils.BindJSONOrAbort(c, &updatedStep) {
+		return
+	}
+
+	if !enforceAIRoadmapTaskGate(c, taskID) {
 		return
 	}
 
@@ -224,6 +247,10 @@ func (h *TaskHandler) DeleteStep(c *gin.Context) {
 	taskID := c.Param("taskid")
 	stepID := c.Param("stepid")
 
+	if !enforceAIRoadmapTaskGate(c, taskID) {
+		return
+	}
+
 	err := database.DeleteStep(c, taskID, stepID)
 	if err != nil {
 		utils.InternalErrorResponse(c, err)
@@ -239,6 +266,10 @@ func (h *TaskHandler) DeleteStep(c *gin.Context) {
 func (h *TaskHandler) CompleteAllSteps(c *gin.Context) {
 	ctx := c.Request.Context()
 	taskID := c.Param("taskid")
+
+	if !enforceAIRoadmapTaskGate(c, taskID) {
+		return
+	}
 
 	stepsCompleted, err := h.service.CompleteAllSteps(c, taskID)
 	if err != nil {
@@ -271,4 +302,15 @@ func (h *TaskHandler) CompleteAllSteps(c *gin.Context) {
 		"task_id":         taskID,
 	})
 	log.Info(ctx, "All steps completed for task", fmt.Sprintf("task_id=%s, steps=%d", taskID, stepsCompleted))
+}
+
+// enforceAIRoadmapTaskGate blocks writes to a task (and its steps) that
+// belongs to a milestone of an AI roadmap the owner can't run without Pro
+// (drserver#130). Standalone and habit tasks are never gated. Returns false
+// when a response has already been written.
+func enforceAIRoadmapTaskGate(c *gin.Context, taskID string) bool {
+	userID := c.GetString("user_id")
+	return utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForTask(userID, taskID)
+	})
 }

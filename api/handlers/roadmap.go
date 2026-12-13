@@ -5,6 +5,7 @@ import (
 	"dr/server/analytics"
 	"dr/server/database"
 	"dr/server/log"
+	"dr/server/middleware"
 	"dr/server/notifications"
 	"dr/server/types"
 	"errors"
@@ -55,8 +56,20 @@ func (h *RoadmapHandler) CreateRoadmap(c *gin.Context) {
 	}
 
 	userID := c.GetString("user_id")
-	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
-		return database.CheckCreateRoadmap(userID)
+	// Only self-built roadmaps count toward the free cap (drserver#130). An
+	// AI roadmap is free to save; running it is gated at start instead
+	// (CheckRunAIRoadmap), so the type can't be used to dodge the cap.
+	if newRoadmap.Type != string(types.RoadmapTypeAIGenerated) {
+		if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+			return database.CheckCreateRoadmap(userID)
+		}) {
+			return
+		}
+	} else if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		// The body is stored as sent, so an AI roadmap saved with a
+		// start_date (or already completed) would be running without ever
+		// going through PUT /start.
+		return database.CheckCreateStartedAIRoadmap(userID, newRoadmap)
 	}) {
 		return
 	}
@@ -176,6 +189,16 @@ func (h *RoadmapHandler) UpdateRoadmap(c *gin.Context) {
 		return
 	}
 
+	// This endpoint writes start_date and completed from the body, so it can
+	// start or finish a roadmap just like PUT /start. Gate that for AI
+	// roadmaps (drserver#130); plain edits are never blocked.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForUpdate(userID, roadmapID, updatedRoadmap)
+	}) {
+		return
+	}
+
 	log.Info(ctx, "Updating roadmap", roadmapID)
 
 	roadmap := h.service.Update(c, roadmapID, updatedRoadmap)
@@ -229,6 +252,18 @@ func (h *RoadmapHandler) UpdateMilestone(c *gin.Context) {
 		return
 	}
 
+	// Editing a milestone of a STARTED AI roadmap is running it, same as
+	// adding one (CreateMilestone); editing an unstarted preview stays free.
+	// Marking a milestone reached is progress, so that is gated even before
+	// the roadmap is started (drserver#130).
+	userID := c.GetString("user_id")
+	onlyIfStarted := !updatedMilestone.Reached
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForMilestone(userID, milestoneID, onlyIfStarted)
+	}) {
+		return
+	}
+
 	milestone := database.UpdateMilestone(c, milestoneID, updatedMilestone)
 	if milestone.MilestoneID == "" {
 		utils.NotFoundResponse(c, "Milestone")
@@ -248,6 +283,15 @@ func (h *RoadmapHandler) CreateMilestone(c *gin.Context) {
 		return
 	}
 
+	// Adding milestones to a STARTED AI roadmap is running it; editing an
+	// unstarted preview stays free (drserver#130).
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, true)
+	}) {
+		return
+	}
+
 	log.Info(ctx, "Creating milestone for roadmap", roadmapID)
 
 	createdMilestone, err := database.CreateMilestone(c, roadmapID, newMilestone)
@@ -263,6 +307,15 @@ func (h *RoadmapHandler) CreateMilestone(c *gin.Context) {
 func (h *RoadmapHandler) DeleteMilestone(c *gin.Context) {
 	ctx := c.Request.Context()
 	milestoneID := c.Param("milestoneid")
+
+	// Same rule as CreateMilestone: reshaping a STARTED AI roadmap needs Pro,
+	// trimming an unstarted preview is free (drserver#130).
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapForMilestone(userID, milestoneID, true)
+	}) {
+		return
+	}
 
 	err := database.DeleteMilestone(c, milestoneID)
 	if err != nil {
@@ -281,6 +334,15 @@ func (h *RoadmapHandler) StartRoadmap(c *gin.Context) {
 
 	if roadmap.RoadmapID == "" {
 		utils.NotFoundResponse(c, "Roadmap")
+		return
+	}
+
+	// "Start Roadmap" is THE trigger for the AI-roadmap paywall (drserver#130):
+	// a free owner can generate and preview an AI roadmap, but not run it.
+	// Must run before StartRoadmapSchedule writes any dates.
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmap(roadmap.UserID, roadmap)
+	}) {
 		return
 	}
 
@@ -415,6 +477,20 @@ func (h *RoadmapHandler) AcceptAnchorRequest(c *gin.Context) {
 	ctx := c.Request.Context()
 	requestID := c.Param("requestid")
 	userID, _ := c.Get("user_id")
+
+	// A request sent during the owner's trial can outlive it. Refuse with 409
+	// (not 402): the Anchor did nothing wrong, so they mustn't see a paywall.
+	if middleware.IsGatingEnabled() {
+		needsPro, err := database.AnchorRequestOwnerNeedsPro(requestID, c.GetString("user_id"))
+		if err != nil {
+			utils.InternalErrorResponse(c, err)
+			return
+		}
+		if needsPro {
+			OwnerNotProResponse(c, "This roadmap's owner needs Pro to add an Anchor.")
+			return
+		}
+	}
 
 	anchorRequest, err := database.AcceptAnchorRequest(c, requestID)
 	if err != nil {
@@ -762,6 +838,13 @@ func (h *RoadmapHandler) RestartRoadmap(c *gin.Context) {
 	ctx := c.Request.Context()
 	roadmapID := c.Param("roadmapid")
 
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, false)
+	}) {
+		return
+	}
+
 	roadmap, err := h.service.Restart(c, roadmapID)
 	if err != nil {
 		errMsg := err.Error()
@@ -789,6 +872,15 @@ func (h *RoadmapHandler) ShiftDates(c *gin.Context) {
 
 	var req types.ShiftDatesRequest
 	if !utils.BindJSONOrAbort(c, &req) {
+		return
+	}
+
+	// Rescheduling a running AI roadmap is running it, like resume
+	// (drserver#130). Unstarted roadmaps fall through to the 400 below.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, true)
+	}) {
 		return
 	}
 
@@ -824,6 +916,15 @@ func (h *RoadmapHandler) RealignDates(c *gin.Context) {
 	var req types.RealignDatesRequest
 	// Body is optional (offset_days defaults to 0)
 	_ = c.ShouldBindJSON(&req)
+
+	// Rescheduling a running AI roadmap is running it, like resume
+	// (drserver#130). Unstarted roadmaps fall through to the 400 below.
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, true)
+	}) {
+		return
+	}
 
 	roadmap, daysShifted, err := database.RealignRoadmapDates(c, roadmapID, req.OffsetDays)
 	if err != nil {
@@ -877,6 +978,13 @@ func (h *RoadmapHandler) ResumeRoadmap(c *gin.Context) {
 	ctx := c.Request.Context()
 	roadmapID := c.Param("roadmapid")
 
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckRunAIRoadmapByID(userID, roadmapID, false)
+	}) {
+		return
+	}
+
 	roadmap, err := h.service.Resume(c, roadmapID)
 	if err != nil {
 		errMsg := err.Error()
@@ -918,16 +1026,18 @@ func (h *RoadmapHandler) ArchiveRoadmap(c *gin.Context) {
 	log.Info(ctx, "Roadmap archived successfully")
 }
 
-// RestoreRoadmap restores an archived roadmap. Reactivating counts against
-// the free active-roadmap cap (drmobile#183): a free user with an active
-// roadmap must archive or delete it (or upgrade) before reactivating another.
+// RestoreRoadmap restores an archived roadmap. Reactivating a self-built
+// roadmap counts against the free cap (drmobile#183): a free user with an
+// active one must archive or delete it (or upgrade) first. AI roadmaps skip
+// the cap (drserver#130) - restoring is free, running one is gated by
+// CheckRunAIRoadmap.
 func (h *RoadmapHandler) RestoreRoadmap(c *gin.Context) {
 	ctx := c.Request.Context()
 	roadmapID := c.Param("roadmapid")
 
 	userID := c.GetString("user_id")
 	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
-		return database.CheckCreateRoadmap(userID)
+		return database.CheckRestoreRoadmap(userID, roadmapID)
 	}) {
 		return
 	}
@@ -1026,6 +1136,16 @@ func (h *RoadmapHandler) CopySharedRoadmap(c *gin.Context) {
 	ctx := c.Request.Context()
 	token := c.Param("token")
 
+	// A copy is a new roadmap in the caller's account, so it obeys the same
+	// cap as POST /roadmaps: self-built copies count toward the free limit,
+	// AI copies are gated when started (drserver#130).
+	userID := c.GetString("user_id")
+	if !utils.EnforceLimit(c, func() (*types.PlanLimitError, error) {
+		return database.CheckCopySharedRoadmap(userID, token)
+	}) {
+		return
+	}
+
 	roadmap, err := database.CopyRoadmapForUser(c, token)
 	if err != nil {
 		errMsg := err.Error()
@@ -1049,4 +1169,14 @@ func derefID(id *string) string {
 		return ""
 	}
 	return *id
+}
+
+// OwnerNotProResponse writes the 409 used when an Anchor-side action is
+// refused because the roadmap owner's Pro has lapsed (drserver#130). It is
+// deliberately not a 402: the caller is the Anchor, who has nothing to buy.
+func OwnerNotProResponse(c *gin.Context, message string) {
+	c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+		"code":    "owner_not_pro",
+		"message": message,
+	})
 }

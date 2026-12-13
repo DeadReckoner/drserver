@@ -15,7 +15,7 @@ func TestEmailForEvent_InitialPurchaseTrial_TrialStarted(t *testing.T) {
 	kind, vars := emailForEvent(revenuecat.Event{
 		Type:           revenuecat.EventTypeInitialPurchase,
 		PeriodType:     revenuecat.PeriodTypeTrial,
-		ProductID:      "dr_pro_monthly",
+		ProductID:      "com.deadreckoner.pro.monthly",
 		ExpirationAtMs: expires,
 	})
 	assert.Equal(t, email.KindTrialStarted, kind)
@@ -27,7 +27,7 @@ func TestEmailForEvent_InitialPurchaseNoTrial_TrialConverted(t *testing.T) {
 	kind, vars := emailForEvent(revenuecat.Event{
 		Type:       revenuecat.EventTypeInitialPurchase,
 		PeriodType: revenuecat.PeriodTypeNormal,
-		ProductID:  "dr_pro_annual",
+		ProductID:  "com.deadreckoner.pro.yearly",
 	})
 	assert.Equal(t, email.KindTrialConverted, kind)
 	assert.Equal(t, "annual subscription", vars.ProductName)
@@ -37,7 +37,7 @@ func TestEmailForEvent_RenewalTrialConversion_TrialConverted(t *testing.T) {
 	kind, _ := emailForEvent(revenuecat.Event{
 		Type:              revenuecat.EventTypeRenewal,
 		IsTrialConversion: true,
-		ProductID:         "dr_pro_monthly",
+		ProductID:         "com.deadreckoner.pro.monthly",
 	})
 	assert.Equal(t, email.KindTrialConverted, kind)
 }
@@ -45,7 +45,7 @@ func TestEmailForEvent_RenewalTrialConversion_TrialConverted(t *testing.T) {
 func TestEmailForEvent_RegularRenewal_Silent(t *testing.T) {
 	kind, _ := emailForEvent(revenuecat.Event{
 		Type:      revenuecat.EventTypeRenewal,
-		ProductID: "dr_pro_monthly",
+		ProductID: "com.deadreckoner.pro.monthly",
 	})
 	assert.Empty(t, string(kind), "regular renewals should not send email")
 }
@@ -54,7 +54,7 @@ func TestEmailForEvent_Cancellation(t *testing.T) {
 	kind, vars := emailForEvent(revenuecat.Event{
 		Type:           revenuecat.EventTypeCancellation,
 		ExpirationAtMs: time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC).UnixMilli(),
-		ProductID:      "dr_pro_monthly",
+		ProductID:      "com.deadreckoner.pro.monthly",
 	})
 	assert.Equal(t, email.KindCancelled, kind)
 	assert.Equal(t, "June 30, 2026", vars.AccessUntil)
@@ -93,8 +93,8 @@ func TestEmailForEvent_Silent(t *testing.T) {
 }
 
 func TestProductNameFor(t *testing.T) {
-	assert.Equal(t, "monthly subscription", productNameFor("dr_pro_monthly"))
-	assert.Equal(t, "annual subscription", productNameFor("dr_pro_annual"))
+	assert.Equal(t, "monthly subscription", productNameFor("com.deadreckoner.pro.monthly"))
+	assert.Equal(t, "annual subscription", productNameFor("com.deadreckoner.pro.yearly"))
 	assert.Equal(t, "subscription", productNameFor("unknown_product"))
 }
 

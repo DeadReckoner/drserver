@@ -267,10 +267,12 @@ func emailForEvent(evt revenuecat.Event) (email.EmailKind, email.Vars) {
 // productNameFor maps a store product ID to a human-readable name for use
 // in email copy. Adjust when product IDs change in App Store Connect.
 func productNameFor(productID string) string {
+	// Store products in the RevenueCat "default" offering ($rc_monthly /
+	// $rc_annual).
 	switch productID {
-	case "dr_pro_monthly":
+	case "com.deadreckoner.pro.monthly":
 		return "monthly subscription"
-	case "dr_pro_annual":
+	case "com.deadreckoner.pro.yearly":
 		return "annual subscription"
 	}
 	return "subscription"

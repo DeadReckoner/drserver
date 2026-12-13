@@ -44,7 +44,8 @@ type Event struct {
 	// subscriber - useful as a final fallback.
 	OriginalAppUserID string `json:"original_app_user_id,omitempty"`
 
-	// ProductID is the store product identifier (e.g. dr_pro_monthly).
+	// ProductID is the store product identifier (e.g.
+	// com.deadreckoner.pro.monthly or com.deadreckoner.pro.yearly).
 	ProductID string `json:"product_id"`
 
 	// NewProductID appears on PRODUCT_CHANGE events.

@@ -70,6 +70,28 @@ func hfinGenExpectMilestone(mock sqlmock.Sqlmock, found bool) {
 		WillReturnRows(sqlmock.NewRows([]string{"task_id"}))
 }
 
+// hfinGenExpectRoadmapGate stubs the CheckRunAIRoadmapByID lookup of the
+// milestone's roadmap (drserver#130).
+func hfinGenExpectRoadmapGate(mock sqlmock.Sqlmock, roadmapType string, legacyFree, started bool) {
+	var startDate any
+	if started {
+		startDate = time.Now().UTC()
+	}
+	mock.ExpectQuery(`SELECT roadmaps\.roadmap_id, roadmaps\.user_id, roadmaps\.type, roadmaps\.legacy_free, roadmaps\.start_date FROM "roadmaps" WHERE roadmaps\.roadmap_id = \$1 AND roadmaps\.user_id = \$2`).
+		WithArgs(hfinGenRoadmapID, hfinGenUserID, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"roadmap_id", "user_id", "type", "legacy_free", "start_date"}).
+			AddRow(hfinGenRoadmapID, hfinGenUserID, roadmapType, legacyFree, startDate))
+}
+
+// hfinGenExpectFreeEntitlement stubs a free entitlement row with no AI usage.
+func hfinGenExpectFreeEntitlement(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT \* FROM "entitlements" WHERE user_id = \$1`).
+		WithArgs(hfinGenUserID, 1).
+		WillReturnRows(sqlmock.NewRows(
+			[]string{"user_id", "plan", "ai_generations_used", "ai_generations_period_start"}).
+			AddRow(hfinGenUserID, "free", 0, time.Now().UTC()))
+}
+
 // hfinGenExpectFreeCapReached stubs the CheckAIGeneration flow for a free
 // user already at the daily cap: entitlement row, then active roadmap/habit
 // counts. The pro-whitelist email lookup in between is deliberately not
@@ -83,8 +105,8 @@ func hfinGenExpectFreeCapReached(mock sqlmock.Sqlmock) {
 		WillReturnRows(sqlmock.NewRows(
 			[]string{"user_id", "plan", "ai_generations_used", "ai_generations_period_start"}).
 			AddRow(hfinGenUserID, "free", 99, time.Now().UTC()))
-	mock.ExpectQuery(`SELECT count\(\*\) FROM "roadmaps" WHERE user_id = \$1 AND archived = \$2`).
-		WithArgs(hfinGenUserID, false).
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "roadmaps" WHERE user_id = \$1 AND archived = \$2 AND type = \$3`).
+		WithArgs(hfinGenUserID, false, "custom_made").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(`SELECT count\(\*\) FROM "habits" WHERE user_id = \$1 AND archived = \$2`).
 		WithArgs(hfinGenUserID, false).
@@ -139,6 +161,7 @@ func TestAgentGenerateMilestone_FreeCapReached_402(t *testing.T) {
 	router, mock := hfinGenRouter(t, true)
 
 	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "custom_made", false, true)
 	hfinGenExpectFreeCapReached(mock)
 
 	w := testutil.Do(t, router, http.MethodPost,
@@ -154,6 +177,7 @@ func TestAgentGenerateMilestone_PlanCheckError_500(t *testing.T) {
 	router, mock := hfinGenRouter(t, true)
 
 	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "custom_made", false, true)
 	mock.ExpectQuery(`SELECT \* FROM "entitlements" WHERE user_id = \$1`).
 		WithArgs(hfinGenUserID, 1).
 		WillReturnError(errors.New("entitlement lookup failed"))
@@ -220,6 +244,7 @@ func TestAgentNextMilestoneAsync_FreeCapReached_402(t *testing.T) {
 	router, mock := hfinGenRouter(t, true)
 
 	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "custom_made", false, true)
 	hfinGenExpectFreeCapReached(mock)
 
 	w := testutil.Do(t, router, http.MethodPost,
@@ -305,4 +330,61 @@ func TestAgentGenerateAsync_DraftInsertFailure_500(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "Failed to create draft")
+}
+
+// --- AI roadmap run gate (drserver#130) --------------------------------------
+
+// The next milestone of a STARTED, non-legacy AI roadmap needs Pro. The
+// ai_roadmaps check runs before CheckAIGeneration, so a free user sees the
+// ai_roadmaps paywall even with generations left, and no job is created.
+func TestAgentNextMilestoneAsync_StartedAIRoadmap_Free_402AIRoadmaps(t *testing.T) {
+	router, mock := hfinGenRouter(t, true)
+
+	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "ai_generated", false, true)
+	hfinGenExpectFreeEntitlement(mock)
+
+	w := testutil.Do(t, router, http.MethodPost,
+		"/api/v1/agent/generate-next-milestone-async/"+hfinGenMilestoneID, hfinGenUserID,
+		map[string]string{"goalName": "Run a marathon"})
+
+	require.Equal(t, http.StatusPaymentRequired, w.Code, w.Body.String())
+	var resp types.PlanLimitError
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "ai_roadmaps", resp.Feature)
+	assert.Equal(t, "Start your AI roadmap with Pro. Try it free for 14 days.", resp.Message)
+}
+
+// A legacy_free AI roadmap finishes under the old rules: the run gate lets it
+// through and only the daily generation cap applies.
+func TestAgentNextMilestoneAsync_LegacyAIRoadmap_FallsThroughToDailyCap(t *testing.T) {
+	router, mock := hfinGenRouter(t, true)
+
+	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "ai_generated", true, true)
+	hfinGenExpectFreeCapReached(mock)
+
+	w := testutil.Do(t, router, http.MethodPost,
+		"/api/v1/agent/generate-next-milestone-async/"+hfinGenMilestoneID, hfinGenUserID,
+		map[string]string{"goalName": "Run a marathon"})
+
+	require.Equal(t, http.StatusPaymentRequired, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "ai_generations_per_day")
+}
+
+// An unstarted AI roadmap is still a preview: the run gate doesn't apply.
+func TestAgentGenerateMilestone_UnstartedAIRoadmap_NotRunGated(t *testing.T) {
+	router, mock := hfinGenRouter(t, true)
+
+	hfinGenExpectMilestone(mock, true)
+	hfinGenExpectRoadmapGate(mock, "ai_generated", false, false)
+	hfinGenExpectFreeCapReached(mock)
+
+	w := testutil.Do(t, router, http.MethodPost,
+		"/api/v1/agent/generateMilestone/"+hfinGenMilestoneID, hfinGenUserID,
+		map[string]string{"goalName": "Run a marathon"})
+
+	require.Equal(t, http.StatusPaymentRequired, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "ai_generations_per_day")
+	assert.NotContains(t, w.Body.String(), "ai_roadmaps")
 }

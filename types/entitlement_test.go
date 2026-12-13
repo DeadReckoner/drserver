@@ -58,9 +58,10 @@ func TestLimitsForPlan(t *testing.T) {
 
 func TestFreeLimits_MatchesProductSpec(t *testing.T) {
 	// Guards against accidental drift from the product spec in the ticket.
+	// drserver#130: 2 habits, Anchors Pro-only, 1 self-built roadmap.
 	assert.Equal(t, 1, FreeLimits.ActiveRoadmaps)
-	assert.Equal(t, 3, FreeLimits.ActiveHabits)
-	assert.Equal(t, 1, FreeLimits.AnchorsPerRoadmap)
+	assert.Equal(t, 2, FreeLimits.ActiveHabits)
+	assert.Equal(t, 0, FreeLimits.AnchorsPerRoadmap)
 	assert.Equal(t, 3, FreeLimits.AIGenerationsPerDay)
 }
 

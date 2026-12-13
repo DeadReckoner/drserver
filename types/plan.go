@@ -39,9 +39,9 @@ type PlanLimits struct {
 // FreeLimits are the caps applied to free-plan users.
 // Paid users get unlimited (PaidLimits below).
 var FreeLimits = PlanLimits{
-	ActiveRoadmaps:      1,
-	ActiveHabits:        3,
-	AnchorsPerRoadmap:   1,
+	ActiveRoadmaps:      1, // self-built (custom_made) roadmaps only
+	ActiveHabits:        2,
+	AnchorsPerRoadmap:   0, // roadmap Anchors are Pro-only (legacy_free roadmaps excepted)
 	AIGenerationsPerDay: 3,
 }
 
@@ -75,4 +75,11 @@ const (
 	FeatureArchive            FeatureKey = "archive"
 	FeatureWeeklyReview       FeatureKey = "weekly_review"
 	FeatureMessagingReactions FeatureKey = "messaging_reactions"
+
+	// FeatureAIRoadmaps gates RUNNING an AI-generated roadmap (start,
+	// restart, resume, task/step edits, next-milestone generation).
+	// Generating and previewing one stays free.
+	FeatureAIRoadmaps FeatureKey = "ai_roadmaps"
+	// FeaturePlanImport gates importing an existing plan document.
+	FeaturePlanImport FeatureKey = "plan_import"
 )

@@ -3099,6 +3099,14 @@ components:
           type: string
           description: User's current skill level for this roadmap goal
           example: "Beginner"
+        legacy_free:
+          type: boolean
+          readOnly: true
+          default: false
+          description: |
+            True for roadmaps started (or anchored) before the Pro trial
+            release. They finish under the old free rules, including their
+            Anchor. Server-owned: ignored on create, cleared on restart.
         macro_map:
           $ref: '#/components/schemas/MacroMap'
           description: Strategic overview of the roadmap (only present in ai_generated roadmaps)

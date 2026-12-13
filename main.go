@@ -68,6 +68,10 @@ func setupScheduler(db *gorm.DB) *cron.Cron {
 	mustRegister(c, "* * * * *", "deliver_pending", jobs.DeliverPendingNotifications(db))
 	mustRegister(c, "0 * * * *", "cleanup_delivery_log", jobs.CleanupDeliveryLog(db))
 
+	// Billing notice: "Your Pro trial ends in 2 days" (drserver#130). Hourly
+	// is plenty for a 48h window; the job sends each trial's reminder once.
+	mustRegister(c, "0 * * * *", "scan_trial_ending", jobs.ScanTrialEndingReminders(db))
+
 	// Recovery, not notification work: generation goroutines run detached from
 	// the request and die with the process, so this is what unsticks a user
 	// whose roadmap was mid-generation during a deploy. Every 5 minutes bounds
