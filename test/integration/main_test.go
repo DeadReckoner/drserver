@@ -186,6 +186,8 @@ var migrationFiles = []string{
 	// Pro trial gating (drserver#130): roadmaps.legacy_free and
 	// entitlements.trial_reminder_sent_at.
 	"20261205000000_pro_trial_gating.sql",
+	// RevenueCat webhook audit log, for replaying dropped events (drserver#139).
+	"20260531000000_create_entitlement_events.sql",
 }
 
 // afterMigrationSQL runs right after the named migration file. It stands in

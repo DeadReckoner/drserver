@@ -1,6 +1,7 @@
 package revenuecat
 
 import (
+	"database/sql/driver"
 	"testing"
 	"time"
 
@@ -93,19 +94,37 @@ func TestResolveUserID_NoneValid(t *testing.T) {
 func TestTouchesProEntitlement(t *testing.T) {
 	tests := []struct {
 		name string
+		env  string
 		evt  Event
 		want bool
 	}{
-		{"singular pro", Event{EntitlementID: "pro"}, true},
-		{"plural contains pro", Event{EntitlementIDs: []string{"pro", "beta"}}, true},
-		{"empty (legacy)", Event{}, true},
-		{"non-pro only", Event{EntitlementID: "beta"}, false},
+		{"default: RC project identifier", "", Event{EntitlementIDs: []string{"Dead Reckoner Pro"}}, true},
+		{"default: singular RC project identifier", "", Event{EntitlementID: "Dead Reckoner Pro"}, true},
+		{"default: singular pro", "", Event{EntitlementID: "pro"}, true},
+		{"default: plural contains pro", "", Event{EntitlementIDs: []string{"pro", "beta"}}, true},
+		{"default: empty (legacy)", "", Event{}, true},
+		{"default: non-pro only", "", Event{EntitlementID: "beta"}, false},
+		{"default: case-sensitive", "", Event{EntitlementIDs: []string{"dead reckoner pro"}}, false},
+		{"env: single id", "Gold", Event{EntitlementIDs: []string{"Gold"}}, true},
+		{"env: replaces defaults", "Gold", Event{EntitlementIDs: []string{"pro"}}, false},
+		{"env: list with spaces", " Gold , Dead Reckoner Pro ", Event{EntitlementIDs: []string{"Dead Reckoner Pro"}}, true},
+		{"env: only separators falls back to defaults", " , ", Event{EntitlementIDs: []string{"Dead Reckoner Pro"}}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(ProEntitlementEnvVar, tt.env)
 			assert.Equal(t, tt.want, touchesProEntitlement(tt.evt))
+			assert.Equal(t, !tt.want, IsUnrecognisedEntitlement(tt.evt))
 		})
 	}
+}
+
+func TestProEntitlementIDs(t *testing.T) {
+	t.Setenv(ProEntitlementEnvVar, "")
+	assert.Equal(t, []string{"Dead Reckoner Pro", "pro"}, ProEntitlementIDs())
+
+	t.Setenv(ProEntitlementEnvVar, "Dead Reckoner Pro, pro ,,legacy")
+	assert.Equal(t, []string{"Dead Reckoner Pro", "pro", "legacy"}, ProEntitlementIDs())
 }
 
 // --- MapStoreToSource --------------------------------------------------------
@@ -156,6 +175,104 @@ func TestApply_InitialPurchase_Trial(t *testing.T) {
 	status, err := Apply(db, evt)
 	assert.Equal(t, ApplyStatusApplied, status)
 	assert.NoError(t, err)
+}
+
+// argRecorder is a sqlmock.Argument that accepts anything and remembers what
+// it saw, so a test can assert on UPDATE values without depending on the
+// column order Gorm picks.
+type argRecorder struct{ seen *[]driver.Value }
+
+func (a argRecorder) Match(v driver.Value) bool {
+	*a.seen = append(*a.seen, v)
+	return true
+}
+
+func anyArgs(n int, seen *[]driver.Value) []driver.Value {
+	out := make([]driver.Value, n)
+	for i := range out {
+		out[i] = argRecorder{seen: seen}
+	}
+	return out
+}
+
+// Regression for drserver#139: the RC project's entitlement identifier is
+// "Dead Reckoner Pro", not "pro". A trial INITIAL_PURCHASE carrying it must
+// unlock Pro (plan=paid, status=trialing).
+func TestApply_InitialPurchase_Trial_DeadReckonerProEntitlement(t *testing.T) {
+	t.Setenv(ProEntitlementEnvVar, "")
+	db, mock := newDB(t)
+	expectPreflightRead(mock, time.Now().Add(-1*time.Hour))
+
+	var seen []driver.Value
+	mock.ExpectBegin()
+	// 11 SET columns (incl. trial_reminder_sent_at) + updated_at + user_id.
+	mock.ExpectExec(`UPDATE "entitlements" SET .*"plan"=.*"status"=`).
+		WithArgs(anyArgs(13, &seen)...).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	evt := Event{
+		ID:                    "2DFE268F-5615-4C4A-8957-83BD7E1DB86C",
+		Type:                  EventTypeInitialPurchase,
+		AppUserID:             testUserID,
+		Store:                 StoreAppStore,
+		Environment:           "SANDBOX",
+		ProductID:             testProductID,
+		PeriodType:            PeriodTypeTrial,
+		EventTimestampMs:      time.Now().UnixMilli(),
+		PurchasedAtMs:         time.Now().UnixMilli(),
+		ExpirationAtMs:        time.Now().Add(7 * 24 * time.Hour).UnixMilli(),
+		EntitlementIDs:        []string{"Dead Reckoner Pro"},
+		OriginalTransactionID: testOrigTxnID,
+	}
+
+	status, err := Apply(db, evt)
+	require.NoError(t, err)
+	assert.Equal(t, ApplyStatusApplied, status)
+	assert.Contains(t, seen, driver.Value(types.PlanPaid))
+	assert.Contains(t, seen, driver.Value("trialing"))
+}
+
+func TestApply_UnrelatedEntitlement_StillNoop(t *testing.T) {
+	t.Setenv(ProEntitlementEnvVar, "")
+	db, _ := newDB(t) // no DB calls expected
+
+	evt := Event{
+		ID:             testEventID,
+		Type:           EventTypeInitialPurchase,
+		AppUserID:      testUserID,
+		Store:          StoreAppStore,
+		PeriodType:     PeriodTypeTrial,
+		EntitlementIDs: []string{"Dead Reckoner Plus"},
+	}
+	status, err := Apply(db, evt)
+	assert.NoError(t, err)
+	assert.Equal(t, ApplyStatusNoopUnknown, status)
+}
+
+// Replay ignores entitlements.updated_at: by the time a dropped event is
+// replayed, unrelated writes (AI usage counters, reminders) will have bumped it.
+func TestReplay_SkipsUpdatedAtStaleCheck(t *testing.T) {
+	db, mock := newDB(t)
+	expectPreflightRead(mock, time.Now()) // newer than the event
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE "entitlements" SET`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	evt := Event{
+		ID:               testEventID,
+		Type:             EventTypeInitialPurchase,
+		AppUserID:        testUserID,
+		Store:            StoreAppStore,
+		PeriodType:       PeriodTypeTrial,
+		EventTimestampMs: time.Now().Add(-24 * time.Hour).UnixMilli(),
+		ExpirationAtMs:   time.Now().Add(6 * 24 * time.Hour).UnixMilli(),
+		EntitlementIDs:   []string{"Dead Reckoner Pro"},
+	}
+	status, err := Replay(db, evt)
+	require.NoError(t, err)
+	assert.Equal(t, ApplyStatusApplied, status)
 }
 
 func TestApply_Renewal(t *testing.T) {

@@ -165,6 +165,20 @@ func (h *WebhookHandler) RevenueCatWebhook(c *gin.Context) {
 		return
 	}
 
+	// An event dropped because it names an entitlement we don't gate on
+	// usually means REVENUECAT_PRO_ENTITLEMENT_ID doesn't match the RC
+	// project (drserver#139). Surface it on the failure stream so the
+	// mismatch shows up in monitoring instead of as silent no-ops.
+	if applyStatus == revenuecat.ApplyStatusNoopUnknown && revenuecat.IsUnrecognisedEntitlement(env.Event) {
+		log.Failure(ctx, log.FailureBilling, "unrecognised_entitlement", nil,
+			slog.String("provider", "revenuecat"),
+			slog.String("event_id", env.Event.ID),
+			slog.String("event_type", env.Event.Type),
+			slog.String("entitlement_id", env.Event.EntitlementID),
+			slog.Any("entitlement_ids", env.Event.EntitlementIDs),
+			slog.Any("expected_entitlement_ids", revenuecat.ProEntitlementIDs()))
+	}
+
 	log.Info(ctx, "RC webhook: handled",
 		"event_id="+env.Event.ID, "type="+env.Event.Type, "apply="+applyStatus)
 
