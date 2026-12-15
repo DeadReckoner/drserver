@@ -73,7 +73,8 @@ type Event struct {
 	ExpirationAtMs int64 `json:"expiration_at_ms"`
 
 	// EntitlementIDs lists the RC entitlement IDs this event applies to.
-	// We only care about events that touch the "pro" entitlement.
+	// We only care about events that touch the Pro entitlement (see
+	// ProEntitlementIDs).
 	EntitlementIDs []string `json:"entitlement_ids,omitempty"`
 
 	// EntitlementID is the singular form, set on older event versions. We
