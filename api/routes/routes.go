@@ -104,6 +104,7 @@ func setupAdminRoutes(router *gin.Engine, h *handlers.AdminHandler) {
 	admin.Use(handlers.AdminAuthMiddleware())
 	{
 		admin.POST("/users/:userid/plan", utils.ValidateUUID("userid"), h.SetUserPlan)
+		admin.POST("/revenuecat/events/:eventid/replay", h.ReplayRevenueCatEvent)
 	}
 }
 

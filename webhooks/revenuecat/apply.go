@@ -3,6 +3,8 @@ package revenuecat
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"dr/server/types"
@@ -34,6 +36,22 @@ import (
 //	TEST                    -> log only
 //	(anything else)         -> noop_unknown
 func Apply(tx *gorm.DB, evt Event) (string, error) {
+	return apply(tx, evt, true)
+}
+
+// Replay re-runs Apply for an event that was already recorded in
+// entitlement_events but was not applied at the time (for example, it was
+// dropped as noop_unknown because the entitlement identifier was not
+// recognised). It skips the stale check against entitlements.updated_at:
+// that column is bumped by any write to the row (AI usage counters, trial
+// reminders), so a replayed event would almost always look stale. The caller
+// is responsible for checking that no newer event has been applied for the
+// same user.
+func Replay(tx *gorm.DB, evt Event) (string, error) {
+	return apply(tx, evt, false)
+}
+
+func apply(tx *gorm.DB, evt Event, checkStale bool) (string, error) {
 	if !touchesProEntitlement(evt) {
 		// Event is for an entitlement we don't gate on (e.g. a secondary
 		// entitlement we haven't defined). Log and skip.
@@ -56,6 +74,9 @@ func Apply(tx *gorm.DB, evt Event) (string, error) {
 	var ent types.Entitlement
 	switch err := tx.Where("user_id = ?", userID).First(&ent).Error; {
 	case err == nil:
+		if !checkStale {
+			break
+		}
 		eventTime := time.UnixMilli(evt.EventTimestampMs)
 		if !ent.UpdatedAt.IsZero() && eventTime.Before(ent.UpdatedAt) {
 			return ApplyStatusNoopStale, nil
@@ -112,24 +133,66 @@ func ResolveUserID(evt Event) string {
 	return ""
 }
 
+// ProEntitlementEnvVar names the env var holding the RevenueCat entitlement
+// identifier(s) that unlock Pro. Comma-separated; whitespace around each entry
+// is trimmed. Identifiers are matched exactly (RC identifiers are
+// case-sensitive).
+const ProEntitlementEnvVar = "REVENUECAT_PRO_ENTITLEMENT_ID"
+
+// defaultProEntitlementIDs is used when ProEntitlementEnvVar is unset or
+// empty. "Dead Reckoner Pro" is the identifier configured in the RevenueCat
+// project (and what the app reads from EXPO_PUBLIC_ENTITLEMENT_ID); "pro" is
+// kept for compatibility with the original hard-coded value.
+var defaultProEntitlementIDs = []string{"Dead Reckoner Pro", "pro"}
+
+// ProEntitlementIDs returns the RevenueCat entitlement identifiers that this
+// server treats as the Pro entitlement.
+func ProEntitlementIDs() []string {
+	raw := strings.TrimSpace(os.Getenv(ProEntitlementEnvVar))
+	if raw == "" {
+		return defaultProEntitlementIDs
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if id := strings.TrimSpace(p); id != "" {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return defaultProEntitlementIDs
+	}
+	return out
+}
+
+// IsUnrecognisedEntitlement reports whether Apply will drop evt because it
+// names only entitlements we don't gate on. The webhook handler uses it to
+// flag a likely config mismatch in monitoring.
+func IsUnrecognisedEntitlement(evt Event) bool {
+	return !touchesProEntitlement(evt)
+}
+
 // touchesProEntitlement returns true when the event's entitlement_id (or any
-// of entitlement_ids) is the "pro" entitlement we gate on. Events for other
+// of entitlement_ids) is one of ProEntitlementIDs. Events for other
 // entitlements (e.g. one-shot purchases or experiments) are recorded but do
 // not mutate our pro plan state.
 func touchesProEntitlement(evt Event) bool {
-	const pro = "pro"
-	if evt.EntitlementID == pro {
-		return true
-	}
-	for _, id := range evt.EntitlementIDs {
-		if id == pro {
-			return true
-		}
-	}
 	// Some event types (REFUND, EXPIRATION, etc.) omit entitlement_ids;
 	// treat absence as "applies to whatever the user had". A user that
 	// never had pro can't have an expiration for it, so this is safe.
-	return len(evt.EntitlementIDs) == 0 && evt.EntitlementID == ""
+	if len(evt.EntitlementIDs) == 0 && evt.EntitlementID == "" {
+		return true
+	}
+	for _, pro := range ProEntitlementIDs() {
+		if evt.EntitlementID == pro {
+			return true
+		}
+		for _, id := range evt.EntitlementIDs {
+			if id == pro {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // --- Per-event-type appliers --------------------------------------------------

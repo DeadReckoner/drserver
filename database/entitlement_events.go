@@ -51,3 +51,58 @@ func EntitlementEventExists(tx *gorm.DB, eventID string) (bool, error) {
 	}
 	return count > 0, nil
 }
+
+// GetEntitlementEvent loads a recorded webhook event by its provider event_id.
+// Returns gorm.ErrRecordNotFound when no such event was recorded.
+func GetEntitlementEvent(tx *gorm.DB, eventID string) (*types.EntitlementEvent, error) {
+	if tx == nil {
+		tx = db
+	}
+	var evt types.EntitlementEvent
+	if err := tx.Where("event_id = ?", eventID).First(&evt).Error; err != nil {
+		return nil, err
+	}
+	return &evt, nil
+}
+
+// HasNewerAppliedEntitlementEvent reports whether an event newer than
+// eventTimestampMs has already been applied for userID. Used before replaying
+// an old event so a replay can't overwrite a later state change.
+func HasNewerAppliedEntitlementEvent(tx *gorm.DB, userID string, eventTimestampMs int64) (bool, error) {
+	if tx == nil {
+		tx = db
+	}
+	var count int64
+	if err := tx.Model(&types.EntitlementEvent{}).
+		Where("user_id = ? AND event_timestamp_ms > ? AND apply_status = ?",
+			userID, eventTimestampMs, "applied").
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// UpdateEntitlementEventApplyResult records the outcome of replaying an event.
+// userID is written only when non-nil, so an existing link is never cleared.
+func UpdateEntitlementEventApplyResult(tx *gorm.DB, eventID, applyStatus, applyError string, userID *string) error {
+	if tx == nil {
+		tx = db
+	}
+	updates := map[string]interface{}{
+		"apply_status": applyStatus,
+		"apply_error":  nullableText(applyError),
+	}
+	if userID != nil {
+		updates["user_id"] = *userID
+	}
+	return tx.Model(&types.EntitlementEvent{}).
+		Where("event_id = ?", eventID).
+		Updates(updates).Error
+}
+
+func nullableText(s string) interface{} {
+	if s == "" {
+		return nil
+	}
+	return s
+}

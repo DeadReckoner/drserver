@@ -160,7 +160,7 @@ func TestRCWebhook_HappyPath_InitialPurchase(t *testing.T) {
 			"event_timestamp_ms": time.Now().UnixMilli(),
 			"purchased_at_ms":    time.Now().UnixMilli(),
 			"expiration_at_ms":   time.Now().Add(7 * 24 * time.Hour).UnixMilli(),
-			"entitlement_ids":    []string{"pro"},
+			"entitlement_ids":    []string{"Dead Reckoner Pro"},
 		},
 	}
 	w := postRC(t, rcRouter(db), "real-secret", body)
