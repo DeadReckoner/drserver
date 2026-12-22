@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -165,4 +166,41 @@ func TestGetAnchoring_InvalidDate(t *testing.T) {
 	router := testutil.NewTestRouterAs(db, anchorUserID)
 	w := testutil.Do(t, router, http.MethodGet, "/api/v1/friends/anchoring?date=07-01-2026", anchorUserID, nil)
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+}
+
+// A failed friends lookup must answer with an error. An empty 200 would tell
+// the app this person has no friends.
+func TestGetFriends_LookupFails_500(t *testing.T) {
+	db, mock := testutil.NewSqlmockDBRegex(t)
+	t.Cleanup(database.SetDBForTest(db))
+
+	mock.ExpectQuery(`SELECT \* FROM "friendships" WHERE \(requester_id = \$1 OR addressee_id = \$2\) AND status = \$3`).
+		WithArgs(anchorUserID, anchorUserID, "accepted").
+		WillReturnError(errors.New("connection reset"))
+
+	router := testutil.NewTestRouterAs(db, anchorUserID)
+	w := testutil.Do(t, router, http.MethodGet, "/api/v1/friends", anchorUserID, nil)
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), "connection reset")
+	// Not a list: the app must not be able to read this as "no friends".
+	var friends []types.FriendResponse
+	assert.Error(t, json.Unmarshal(w.Body.Bytes(), &friends))
+}
+
+func TestGetFriends_NoFriends_200EmptyList(t *testing.T) {
+	db, mock := testutil.NewSqlmockDBRegex(t)
+	t.Cleanup(database.SetDBForTest(db))
+
+	mock.ExpectQuery(`SELECT \* FROM "friendships" WHERE \(requester_id = \$1 OR addressee_id = \$2\) AND status = \$3`).
+		WithArgs(anchorUserID, anchorUserID, "accepted").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	router := testutil.NewTestRouterAs(db, anchorUserID)
+	w := testutil.Do(t, router, http.MethodGet, "/api/v1/friends", anchorUserID, nil)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var friends []types.FriendResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &friends))
+	assert.Empty(t, friends)
 }

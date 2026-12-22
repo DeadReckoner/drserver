@@ -127,12 +127,18 @@ func GetFriendRequests(c *gin.Context) []types.Friendship {
 }
 
 // GetFriends returns all accepted friendships for the user
-func GetFriends(c *gin.Context) []types.Friendship {
+// GetFriends returns the caller's accepted friendships.
+//
+// A failed lookup is returned as an error, never as an empty list: to the app
+// an empty list means "this person has no friends", and it acts on that (it
+// shows "No friends found", and offers to remove an Anchor who is missing
+// from the list).
+func GetFriends(c *gin.Context) ([]types.Friendship, error) {
 	var friendships []types.Friendship
 	userID, exists := c.Get("user_id")
 	if !exists || userID == "" {
 		log.Println("missing or invalid user_id")
-		return []types.Friendship{}
+		return []types.Friendship{}, errors.New("missing or invalid user_id")
 	}
 
 	result := db.Where("(requester_id = ? OR addressee_id = ?) AND status = ?", userID, userID, "accepted").
@@ -143,10 +149,10 @@ func GetFriends(c *gin.Context) []types.Friendship {
 
 	if result.Error != nil {
 		log.Println("Error fetching friends:", result.Error)
-		return []types.Friendship{}
+		return []types.Friendship{}, result.Error
 	}
 
-	return friendships
+	return friendships, nil
 }
 
 // GetFriendProfile returns a friend's profile with allowed roadmaps and habits
