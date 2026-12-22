@@ -126,7 +126,6 @@ func GetFriendRequests(c *gin.Context) []types.Friendship {
 	return friendships
 }
 
-// GetFriends returns all accepted friendships for the user
 // GetFriends returns the caller's accepted friendships.
 //
 // A failed lookup is returned as an error, never as an empty list: to the app
