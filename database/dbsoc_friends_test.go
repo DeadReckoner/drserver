@@ -227,16 +227,40 @@ func TestGetFriends_FiltersOnAccepted(t *testing.T) {
 		WithArgs(dbsocMeID).
 		WillReturnRows(dbsocUserRow(dbsocMeID))
 
-	friends := GetFriends(dbsocCtx(dbsocMeID))
+	friends, err := GetFriends(dbsocCtx(dbsocMeID))
+	require.NoError(t, err)
 	require.Len(t, friends, 1)
 	assert.Equal(t, "accepted", friends[0].Status)
 }
 
-func TestGetFriends_MissingUserID_EmptyNoQueries(t *testing.T) {
+func TestGetFriends_NoFriends_EmptyNoError(t *testing.T) {
+	mock := dbsocMockDB(t)
+	mock.ExpectQuery(`SELECT \* FROM "friendships" WHERE \(requester_id = \$1 OR addressee_id = \$2\) AND status = \$3`).
+		WithArgs(dbsocMeID, dbsocMeID, "accepted").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	friends, err := GetFriends(dbsocCtx(dbsocMeID))
+	require.NoError(t, err)
+	assert.Empty(t, friends)
+}
+
+// A failed lookup must not look like "no friends".
+func TestGetFriends_QueryFails_ReturnsError(t *testing.T) {
+	mock := dbsocMockDB(t)
+	mock.ExpectQuery(`SELECT \* FROM "friendships" WHERE \(requester_id = \$1 OR addressee_id = \$2\) AND status = \$3`).
+		WithArgs(dbsocMeID, dbsocMeID, "accepted").
+		WillReturnError(errors.New("connection reset"))
+
+	friends, err := GetFriends(dbsocCtx(dbsocMeID))
+	require.Error(t, err)
+	assert.Empty(t, friends)
+}
+
+func TestGetFriends_MissingUserID_ErrorNoQueries(t *testing.T) {
 	dbsocMockDB(t)
 
-	friends := GetFriends(dbsocCtx(""))
-	require.NotNil(t, friends)
+	friends, err := GetFriends(dbsocCtx(""))
+	require.Error(t, err)
 	assert.Empty(t, friends)
 }
 

@@ -111,7 +111,14 @@ func (h *FriendHandler) GetFriends(c *gin.Context) {
 		return
 	}
 
-	friendships := database.GetFriends(c)
+	friendships, err := database.GetFriends(c)
+	if err != nil {
+		// The cause is logged where it happened. The client only needs to
+		// know the list could not be loaded, so it does not read the failure
+		// as "no friends".
+		utils.ErrorResponse(c, http.StatusInternalServerError, "Failed to load friends")
+		return
+	}
 
 	// Transform friendships to friend responses
 	friends := make([]types.FriendResponse, 0, len(friendships))
